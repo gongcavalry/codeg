@@ -41,6 +41,8 @@
 //! arm is self-describing, while the enum has 118 values whose numbering is
 //! upstream's to change.
 
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -540,6 +542,7 @@ impl ErrorDetails {
 
 pub struct AntigravityParser {
     base_dir: PathBuf,
+    extra_roots: Vec<PathBuf>,
 }
 
 impl AntigravityParser {
@@ -547,10 +550,16 @@ impl AntigravityParser {
         Self::for_env(&AgentEnv::inherited())
     }
 
-    /// The history of the Antigravity server launched with `env`.
+    /// The history of the Antigravity server launched with `env`, plus local
+    /// Antigravity Desktop (`<home>/antigravity`) and CLI (`<home>/antigravity-cli`) roots.
     pub fn for_env(env: &AgentEnv) -> Self {
+        let gemini_home = resolve_gemini_home_for_env(env);
         Self {
-            base_dir: resolve_antigravity_sessions_dir_for_env(env),
+            base_dir: gemini_home.join(ACP_SUBDIR).join(SESSIONS_DIR_NAME),
+            extra_roots: vec![
+                gemini_home.join("antigravity"),
+                gemini_home.join("antigravity-cli"),
+            ],
         }
     }
 
@@ -558,7 +567,20 @@ impl AntigravityParser {
     /// (test fixtures).
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_base_dir(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            extra_roots: Vec::new(),
+        }
+    }
+
+    /// Construct a parser with both an ACP `conversations/` dir and extra
+    /// desktop/CLI roots (test fixtures).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_roots(base_dir: PathBuf, extra_roots: Vec<PathBuf>) -> Self {
+        Self {
+            base_dir,
+            extra_roots,
+        }
     }
 
     fn db_path(&self, conversation_id: &str) -> PathBuf {
@@ -604,65 +626,133 @@ impl Default for AntigravityParser {
 
 impl AgentParser for AntigravityParser {
     fn list_conversations(&self) -> Result<Vec<ConversationSummary>, ParseError> {
-        let mut conversations = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.base_dir) else {
-            return Ok(conversations);
-        };
+        let mut by_id: HashMap<String, ConversationSummary> = HashMap::new();
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("db") {
-                continue;
+        if let Ok(entries) = std::fs::read_dir(&self.base_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("db") {
+                    continue;
+                }
+                let Some(conversation_id) =
+                    path.file_stem().map(|s| s.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let parsed = self.build(&conversation_id);
+                if parsed.turns.is_empty() {
+                    continue;
+                }
+                by_id.insert(
+                    conversation_id.clone(),
+                    self.summary_from(&conversation_id, &parsed),
+                );
             }
-            let Some(conversation_id) = path.file_stem().map(|s| s.to_string_lossy().into_owned())
-            else {
-                continue;
-            };
-            let parsed = self.build(&conversation_id);
-            // A session whose DB is still the pre-created empty file (or which
-            // was cleared) has no content to show — matching the other parsers'
-            // "metadata-only is not listed" rule.
-            if parsed.turns.is_empty() {
-                continue;
-            }
-            conversations.push(self.summary_from(&conversation_id, &parsed));
         }
 
-        conversations.sort_by_key(|c| std::cmp::Reverse(c.started_at));
+        for root in &self.extra_roots {
+            for summary in list_root_summaries(root) {
+                let id = summary.id.clone();
+                let replace = by_id.get(&id).is_none_or(|existing| {
+                    let cur_t = summary.ended_at.unwrap_or(summary.started_at);
+                    let old_t = existing.ended_at.unwrap_or(existing.started_at);
+                    cur_t >= old_t
+                });
+                if replace {
+                    by_id.insert(id, summary);
+                }
+            }
+        }
+
+        let mut conversations: Vec<ConversationSummary> = by_id.into_values().collect();
+        conversations.sort_by_key(|c| std::cmp::Reverse(c.ended_at.unwrap_or(c.started_at)));
         Ok(conversations)
     }
 
     fn get_conversation(&self, conversation_id: &str) -> Result<ConversationDetail, ParseError> {
+        // Check desktop/CLI roots first for transcript.jsonl or conversations/<id>.db.
+        for root in &self.extra_roots {
+            let transcript_path = root
+                .join("brain")
+                .join(conversation_id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            let conv_db_path = root
+                .join(SESSIONS_DIR_NAME)
+                .join(format!("{conversation_id}.db"));
+
+            let mut parsed = if transcript_path.is_file() {
+                parse_transcript_jsonl(&transcript_path)
+            } else {
+                None
+            };
+
+            if parsed.as_ref().is_none_or(|p| p.turns.is_empty()) && conv_db_path.is_file() {
+                let steps = read_steps(&conv_db_path);
+                if !steps.is_empty() {
+                    parsed = Some(project_steps(&steps));
+                }
+            }
+
+            if let Some(mut parsed) = parsed {
+                let meta = lookup_root_summary(root, conversation_id);
+                if parsed.cwd.is_none() {
+                    parsed.cwd = meta.as_ref().and_then(|m| m.folder_path.clone());
+                }
+                if let Some(title) = meta
+                    .as_ref()
+                    .and_then(|m| m.title.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parsed.first_user_text = Some(title.to_string());
+                }
+                if parsed.first_ts.is_none() {
+                    parsed.first_ts = meta.as_ref().map(|m| m.started_at);
+                }
+                if parsed.last_ts.is_none() {
+                    parsed.last_ts = meta.as_ref().and_then(|m| m.ended_at);
+                }
+                return Ok(finalize_detail(self, conversation_id, parsed));
+            }
+            if transcript_path.is_file() || conv_db_path.is_file() {
+                return Ok(finalize_detail(self, conversation_id, SessionParse::default()));
+            }
+        }
+
         if !self.db_path(conversation_id).is_file() {
             return Err(ParseError::ConversationNotFound(
                 conversation_id.to_string(),
             ));
         }
         let parsed = self.build(conversation_id);
+        Ok(finalize_detail(self, conversation_id, parsed))
+    }
+}
 
-        let mut turns = parsed.turns.clone();
-        relocate_orphaned_tool_results(&mut turns);
-        structurize_read_tool_output(&mut turns);
-        backfill_turn_durations(&mut turns, &[]);
+fn finalize_detail(
+    parser: &AntigravityParser,
+    conversation_id: &str,
+    parsed: SessionParse,
+) -> ConversationDetail {
+    let mut turns = parsed.turns.clone();
+    relocate_orphaned_tool_results(&mut turns);
+    structurize_read_tool_output(&mut turns);
+    backfill_turn_durations(&mut turns, &[]);
 
-        // Context-window occupancy is the LATEST step's input side, never the
-        // per-turn sum: usage is recorded per step and every step re-sends the
-        // whole prefix, so summing would re-count the cached prompt once per
-        // step. Capacity is inferred from the model name — the trajectory
-        // records no window size of its own.
-        let max_tokens = infer_context_window_max_tokens(parsed.model.as_deref());
-        let session_stats = merge_context_window_stats(
-            compute_session_stats(&turns),
-            parsed.last_step_input_side,
-            max_tokens,
-        );
+    let max_tokens = infer_context_window_max_tokens(parsed.model.as_deref());
+    let session_stats = merge_context_window_stats(
+        compute_session_stats(&turns),
+        parsed.last_step_input_side,
+        max_tokens,
+    );
 
-        Ok(ConversationDetail {
-            summary: self.summary_from(conversation_id, &parsed),
-            turns,
-            session_stats,
-            transcript_watermark: None,
-        })
+    ConversationDetail {
+        summary: parser.summary_from(conversation_id, &parsed),
+        turns,
+        session_stats,
+        transcript_watermark: None,
     }
 }
 
@@ -703,38 +793,462 @@ fn read_steps(db_path: &Path) -> Vec<Step> {
 }
 
 fn open_trajectory(db_path: &Path) -> Option<Connection> {
-    // A brand-new session's DB is pre-created at 0 bytes before the harness
-    // writes the schema. Opening it read-only succeeds and then fails on the
-    // query; skipping it here keeps the debug log honest.
     if std::fs::metadata(db_path).ok()?.len() == 0 {
         return None;
     }
-    // codeg never mutates the server's stores, so ask for a read-only handle;
-    // fall back to read-write (no CREATE) exactly as the Cursor parser does,
-    // because a live WAL whose index needs recovery cannot be recovered from a
-    // read-only connection (SQLITE_READONLY_RECOVERY).
-    try_open_trajectory(
+    open_sqlite_readonly(db_path, "SELECT count(*) FROM steps")
+}
+
+/// Open any Antigravity SQLite file strictly read-only without ever writing or
+/// mutating live desktop/CLI databases. Falls back to URI `immutable=1` when
+/// WAL recovery would otherwise block a plain read-only open.
+fn open_sqlite_readonly(db_path: &Path, probe_sql: &str) -> Option<Connection> {
+    if !db_path.is_file() {
+        return None;
+    }
+    if let Some(conn) = try_open_sqlite(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        probe_sql,
+    ) {
+        return Some(conn);
+    }
+    let mut uri = url::Url::from_file_path(db_path).ok()?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let conn = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .or_else(|| {
-        try_open_trajectory(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(150));
+    conn.query_row(probe_sql, [], |row| row.get::<_, i64>(0)).ok()?;
+    Some(conn)
+}
+
+fn try_open_sqlite(db_path: &Path, flags: OpenFlags, probe_sql: &str) -> Option<Connection> {
+    let conn = Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(150));
+    conn.query_row(probe_sql, [], |row| row.get::<_, i64>(0)).ok()?;
+    Some(conn)
+}
+
+fn decode_workspace_uri(raw_json: &str) -> Option<String> {
+    let arr: Vec<String> = serde_json::from_str(raw_json).ok()?;
+    for item in arr {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if parsed.scheme() == "file" {
+                if let Ok(path) = parsed.to_file_path() {
+                    return Some(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Some(stripped) = trimmed.strip_prefix("file://") {
+            let decoded = urlencoding::decode(stripped).ok()?;
+            return Some(decoded.into_owned());
+        }
+        if trimmed.starts_with('/') {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn parse_summary_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%d %H:%M:%S%#z"] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
+/// Read at most the trailing 32 KiB of `transcript.jsonl` to grab the latest
+/// `model` string in O(1) I/O without scanning the full log.
+fn peek_transcript_tail_model(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(32_768);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        if !line.contains("\"model\"") {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(model) = val
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(model.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn list_root_summaries(root: &Path) -> Vec<ConversationSummary> {
+    let db_path = root.join("conversation_summaries.db");
+    let Some(conn) = open_sqlite_readonly(&db_path, "SELECT count(*) FROM conversation_summaries")
+    else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, title, workspace_uris, step_count, last_modified_time, last_user_input_time \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id = '' AND killed = 0 \
+         ORDER BY last_modified_time DESC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (id, title, workspace_uris, step_count, last_mod, last_user) = row;
+        if id.trim().is_empty() || step_count <= 0 {
+            continue;
+        }
+        let folder_path = decode_workspace_uri(&workspace_uris);
+        let folder_name = folder_path.as_deref().map(folder_name_from_path);
+        let ended_at = parse_summary_timestamp(&last_mod);
+        let started_at = parse_summary_timestamp(&last_user)
+            .or(ended_at)
+            .unwrap_or_else(Utc::now);
+        let transcript_path = root
+            .join("brain")
+            .join(&id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let model = peek_transcript_tail_model(&transcript_path);
+        let title_opt = {
+            let t = title.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        out.push(ConversationSummary {
+            id,
+            agent_type: AgentType::Antigravity,
+            folder_name,
+            folder_path,
+            title: title_opt,
+            started_at,
+            ended_at,
+            message_count: u32::try_from(step_count).unwrap_or(0),
+            model,
+            git_branch: None,
+            parent_id: None,
+            parent_tool_use_id: None,
+            delegation_call_id: None,
+        });
+    }
+    out
+}
+
+fn lookup_root_summary(root: &Path, conversation_id: &str) -> Option<ConversationSummary> {
+    let db_path = root.join("conversation_summaries.db");
+    let conn = open_sqlite_readonly(&db_path, "SELECT count(*) FROM conversation_summaries")?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT title, workspace_uris, step_count, last_modified_time, last_user_input_time \
+             FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
         )
+        .ok()?;
+    let (title, workspace_uris, step_count, last_mod, last_user) = stmt
+        .query_row([conversation_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .ok()?;
+    let folder_path = decode_workspace_uri(&workspace_uris);
+    let folder_name = folder_path.as_deref().map(folder_name_from_path);
+    let ended_at = parse_summary_timestamp(&last_mod);
+    let started_at = parse_summary_timestamp(&last_user)
+        .or(ended_at)
+        .unwrap_or_else(Utc::now);
+    let title_opt = {
+        let t = title.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    Some(ConversationSummary {
+        id: conversation_id.to_string(),
+        agent_type: AgentType::Antigravity,
+        folder_name,
+        folder_path,
+        title: title_opt,
+        started_at,
+        ended_at,
+        message_count: u32::try_from(step_count.max(0)).unwrap_or(0),
+        model: None,
+        git_branch: None,
+        parent_id: None,
+        parent_tool_use_id: None,
+        delegation_call_id: None,
     })
 }
 
-fn try_open_trajectory(db_path: &Path, flags: OpenFlags) -> Option<Connection> {
-    let conn = Connection::open_with_flags(db_path, flags).ok()?;
-    // The server may hold the trajectory open while codeg lists sessions; give
-    // reads a short grace period rather than failing on a transient lock.
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
-    // Opening is lazy — probe so a handle that cannot actually read reports
-    // failure here instead of silently yielding no rows.
-    conn.query_row("SELECT count(*) FROM steps", [], |row| row.get::<_, i64>(0))
-        .ok()?;
-    Some(conn)
+/// Stream-parse `<root>/brain/<id>/.system_generated/logs/transcript.jsonl` into
+/// structured turns, thinking blocks, tool call pairs, and token usage.
+fn parse_transcript_jsonl(path: &Path) -> Option<SessionParse> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut parsed = SessionParse::default();
+    let mut pending = PendingAssistant::default();
+    let mut pending_tool_ids: VecDeque<String> = VecDeque::new();
+    let mut turn_index = 0_usize;
+    let mut tool_seq = 0_usize;
+
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let ts = obj
+            .get("created_at")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_summary_timestamp);
+        if let Some(ts) = ts {
+            parsed.first_ts.get_or_insert(ts);
+            parsed.last_ts = Some(ts);
+        }
+
+        let source = obj
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let step_type = obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let status = obj
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+
+        if source == "USER_EXPLICIT" || step_type == "USER_INPUT" {
+            if !pending.is_empty() {
+                let fallback = pending.last_ts.or(ts).unwrap_or_else(Utc::now);
+                parsed
+                    .turns
+                    .push(pending.finish(format!("agy-tr-{turn_index}"), fallback));
+                turn_index += 1;
+            }
+            pending = PendingAssistant::default();
+            pending_tool_ids.clear();
+
+            let raw_text = obj
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if raw_text.is_empty() {
+                continue;
+            }
+            let cleaned = strip_user_request_wrapper(raw_text);
+            parsed
+                .first_user_text
+                .get_or_insert_with(|| title_from_user_text(&cleaned));
+            parsed.turns.push(MessageTurn {
+                id: format!("agy-tr-{turn_index}-user"),
+                role: TurnRole::User,
+                blocks: vec![ContentBlock::Text {
+                    text: truncate_str(&cleaned, TEXT_CAP),
+                }],
+                timestamp: ts.unwrap_or_else(Utc::now),
+                usage: None,
+                duration_ms: None,
+                model: None,
+                completed_at: None,
+                agent_message_id: None,
+            });
+            turn_index += 1;
+            parsed.message_count = parsed.message_count.saturating_add(1);
+            continue;
+        }
+
+        if step_type == "PLANNER_RESPONSE" {
+            if let Some(ts) = ts {
+                pending.first_ts.get_or_insert(ts);
+                pending.last_ts = Some(ts);
+            }
+            if let Some(model) = obj
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if pending.model.is_none() {
+                    pending.model = Some(model.to_string());
+                }
+                parsed.model = Some(model.to_string());
+            }
+            let in_tok = obj
+                .get("input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let cache_read = obj
+                .get("cache_read_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let out_tok = obj
+                .get("output_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if in_tok > 0 || cache_read > 0 || out_tok > 0 {
+                pending.usage.input_tokens = pending.usage.input_tokens.saturating_add(in_tok);
+                pending.usage.cache_read_input_tokens =
+                    pending.usage.cache_read_input_tokens.saturating_add(cache_read);
+                pending.usage.output_tokens = pending.usage.output_tokens.saturating_add(out_tok);
+                pending.has_usage = true;
+                let input_side = in_tok.saturating_add(cache_read);
+                if input_side > 0 {
+                    parsed.last_step_input_side = Some(input_side);
+                }
+            }
+            if let Some(thinking) = obj
+                .get("thinking")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pending.blocks.push(ContentBlock::Thinking {
+                    text: truncate_str(thinking, TEXT_CAP),
+                });
+            }
+            if let Some(content) = obj
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pending.blocks.push(ContentBlock::Text {
+                    text: truncate_str(content, TEXT_CAP),
+                });
+                parsed.message_count = parsed.message_count.saturating_add(1);
+            }
+            if let Some(calls) = obj.get("tool_calls").and_then(serde_json::Value::as_array) {
+                for call in calls {
+                    let name = call
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let args_str = call.get("args").map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    });
+                    tool_seq += 1;
+                    let id = format!("agy-tr-tool-{tool_seq}");
+                    pending_tool_ids.push_back(id.clone());
+                    pending.blocks.push(ContentBlock::ToolUse {
+                        tool_use_id: Some(id),
+                        tool_name: name,
+                        input_preview: args_str.map(|s| truncate_str(&s, TOOL_INPUT_CAP)),
+                        status: None,
+                        meta: None,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if source == "MODEL" && step_type == "GENERIC" {
+            if let Some(ts) = ts {
+                pending.first_ts.get_or_insert(ts);
+                pending.last_ts = Some(ts);
+            }
+            if let Some(content) = obj
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let tool_use_id = pending_tool_ids.pop_front();
+                pending.blocks.push(ContentBlock::ToolResult {
+                    tool_use_id,
+                    output_preview: Some(truncate_str(content, TOOL_OUTPUT_CAP)),
+                    is_error: status.eq_ignore_ascii_case("ERROR")
+                        || status.eq_ignore_ascii_case("CORTEX_STEP_STATUS_ERROR"),
+                    agent_stats: None,
+                    images: Vec::new(),
+                    exit_code: None,
+                });
+            }
+            continue;
+        }
+
+        if step_type == "ERROR_MESSAGE" {
+            if let Some(err) = obj
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pending.blocks.push(ContentBlock::Text {
+                    text: format!("[Error] {}", truncate_str(err, TOOL_OUTPUT_CAP)),
+                });
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let fallback = parsed.last_ts.unwrap_or_else(Utc::now);
+        parsed
+            .turns
+            .push(pending.finish(format!("agy-tr-{turn_index}"), fallback));
+    }
+
+    Some(parsed)
+}
+
+fn strip_user_request_wrapper(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            let inner = after[..end].trim();
+            if !inner.is_empty() {
+                return inner.to_string();
+            }
+        }
+    }
+    raw.to_string()
 }
 
 /// The `cwd` the session ran in, from its `.meta` sidecar. Deliberately no
@@ -2357,5 +2871,97 @@ mod tests {
             serde_json::json!(["Frontend"])
         );
         assert_eq!(partly["answers"][1]["selected"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn desktop_root_summaries_and_transcript_jsonl_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop_root = dir.path().join("antigravity");
+        std::fs::create_dir_all(&desktop_root).unwrap();
+
+        let conv_id = "conv-desktop-1";
+        let conn = Connection::open(desktop_root.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace_uris TEXT NOT NULL,
+                step_count INTEGER NOT NULL,
+                last_modified_time TEXT NOT NULL,
+                parent_conversation_id TEXT NOT NULL,
+                killed INTEGER NOT NULL,
+                last_user_input_time TEXT NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, '', 0, ?6)",
+            rusqlite::params![
+                conv_id,
+                "优化工作台性能",
+                r#"["file:///Users/liling/bc-tools/%E4%B8%AD%E6%96%87"]"#,
+                6_i64,
+                "2026-11-28 00:10:00.123456+00:00",
+                "2026-11-28 00:05:00.000000+00:00",
+            ],
+        )
+        .unwrap();
+        // Subagent / killed rows must be excluded.
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('sub-1', 'sub', '[]', 2, '2026-11-28 00:10:00+00:00', ?1, 0, '2026-11-28 00:05:00+00:00')",
+            [conv_id],
+        )
+        .unwrap();
+
+        let logs_dir = desktop_root
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T00:05:00Z","content":"<USER_REQUEST>\n用 Rust 重写前端\n</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T00:05:10Z","model":"gemini-4-carbon-high","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":200,"thinking":"先查工程结构","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo check"}}]}"#,
+                "\n",
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-28T00:05:15Z","content":"Command exited with code 0."}"#,
+                "\n",
+                r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T00:05:20Z","model":"gemini-4-carbon-high","input_tokens":500,"cache_read_tokens":5000,"output_tokens":150,"content":"编译通过。"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let parser =
+            AntigravityParser::with_roots(dir.path().join("acp-empty"), vec![desktop_root]);
+        let list = parser.list_conversations().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, conv_id);
+        assert_eq!(list[0].title.as_deref(), Some("优化工作台性能"));
+        assert_eq!(
+            list[0].folder_path.as_deref(),
+            Some("/Users/liling/bc-tools/中文")
+        );
+        assert_eq!(list[0].model.as_deref(), Some("gemini-4-carbon-high"));
+
+        let detail = parser.get_conversation(conv_id).unwrap();
+        assert_eq!(detail.turns.len(), 2);
+        assert!(matches!(&detail.turns[0].blocks[0], ContentBlock::Text { text } if text == "用 Rust 重写前端"));
+        assert_eq!(detail.turns[1].model.as_deref(), Some("gemini-4-carbon-high"));
+        assert!(detail.turns[1]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Thinking { text } if text == "先查工程结构")));
+        assert!(detail.turns[1]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { output_preview: Some(o), .. } if o.contains("code 0"))));
+        let stats = detail.session_stats.unwrap();
+        assert_eq!(stats.total_usage.unwrap().cache_read_input_tokens, 9000);
+        assert_eq!(stats.context_window_used_tokens, Some(5500));
+        assert_eq!(stats.context_window_max_tokens, Some(1_048_576));
     }
 }

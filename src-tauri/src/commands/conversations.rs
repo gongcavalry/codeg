@@ -188,21 +188,18 @@ async fn backfill_cursor_models(
     Ok(())
 }
 
-/// After a Cursor turn, copy the model named in that session's store onto the
-/// conversation row when the row still has none, and broadcast the sidebar
-/// chip. A no-op for every other agent, and for a Cursor row that already
-/// has a model.
+/// After a turn completes, copy the in-memory `config_options` model onto the
+/// conversation row when the row still has none, without reopening disk
+/// `store.db`. Broadcasts the updated sidebar chip.
 pub(crate) async fn remember_cursor_session_model(
     conn: &sea_orm::DatabaseConnection,
     emitter: &EventEmitter,
     conversation_id: i32,
     agent_type: AgentType,
     external_id: Option<&str>,
+    in_memory_model: Option<&str>,
 ) {
-    if agent_type != AgentType::Cursor {
-        return;
-    }
-    let Some(external_id) = external_id.map(str::trim).filter(|id| !id.is_empty()) else {
+    let Some(model) = in_memory_model.map(str::trim).filter(|m| !m.is_empty()) else {
         return;
     };
     let summary = match conversation_service::get_by_id(conn, conversation_id).await {
@@ -212,46 +209,28 @@ pub(crate) async fn remember_cursor_session_model(
     if summary
         .model
         .as_deref()
-        .is_some_and(|model| !model.trim().is_empty())
+        .is_some_and(|m| !m.trim().is_empty())
     {
         return;
     }
-    let cursor_env = agent_setting_service::load_agent_env(conn, AgentType::Cursor).await;
-    let session_id = external_id.to_string();
-    let model = match tokio::task::spawn_blocking(move || {
-        CursorParser::for_env(&cursor_env).model_for_session(&session_id)
-    })
-    .await
-    {
-        Ok(model) => model,
-        Err(error) => {
-            tracing::warn!(
-                conversation_id,
-                error = %error,
-                "cursor model chip: failed to read the session store"
-            );
-            return;
-        }
+    let updated = match external_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(ext) => conversation_service::seed_model_if_empty_for_session_and_agent(
+            conn,
+            conversation_id,
+            agent_type,
+            ext,
+            model,
+        )
+        .await,
+        None => conversation_service::seed_model_if_empty(conn, conversation_id, model).await,
     };
-    let Some(model) = model else {
-        return;
-    };
-    // Match the external id in the same UPDATE: a row rebound to another
-    // session while the store was read must not inherit the old model.
-    match conversation_service::seed_model_if_empty_for_session(
-        conn,
-        conversation_id,
-        external_id,
-        &model,
-    )
-    .await
-    {
+    match updated {
         Ok(true) => emit_conversation_upsert(emitter, conn, conversation_id).await,
         Ok(false) => {}
         Err(error) => tracing::warn!(
             conversation_id,
             error = %error,
-            "cursor model chip: failed to store the model"
+            "session model chip: failed to store in-memory model"
         ),
     }
 }

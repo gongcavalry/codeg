@@ -1,5 +1,34 @@
 use crate::models::agent::AgentType;
 
+/// Locate an official local `agy` CLI installation if present.
+///
+/// Order: `CODEG_AGY_BIN` env override -> `~/.local/bin/agy` ->
+/// `/Applications/Antigravity.app/Contents/Resources/app/bin/agy` -> `PATH`.
+pub fn find_local_agy_cli() -> Option<std::path::PathBuf> {
+    if let Some(env_bin) = std::env::var_os("CODEG_AGY_BIN").filter(|v| !v.is_empty()) {
+        let p = std::path::PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let local_bin = home.join(".local").join("bin").join("agy");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_bin = std::path::PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+        );
+        if app_bin.is_file() {
+            return Some(app_bin);
+        }
+    }
+    which::which("agy").ok().filter(|p| p.is_file())
+}
+
 #[derive(Debug, Clone)]
 pub enum AgentDistribution {
     Npx {

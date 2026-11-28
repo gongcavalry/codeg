@@ -272,10 +272,9 @@ impl CursorParser {
 
     /// Model of one Cursor session, for the sidebar chip.
     ///
-    /// `lastUsedModel` when the store still has it. Current ACP stores do
-    /// not: the model that actually ran is the `systemPromptFingerprint`
-    /// still linked from the latest conversation root. Blobs left over from
-    /// an earlier model, and no longer linked, are ignored.
+    /// `lastUsedModel` when the store still has it; otherwise the latest
+    /// assistant message's `content[].providerOptions.cursor.modelName`
+    /// linked directly from `latestRootBlobId` (field 1 JSON blobs).
     pub(crate) fn model_for_session(&self, session_id: &str) -> Option<String> {
         let chat_dir = self.find_chat_dir(session_id)?;
         let conn = open_store(&chat_dir.join("store.db"))?;
@@ -283,14 +282,23 @@ impl CursorParser {
         resolved_session_model(&conn, &meta)
     }
 
-    /// Modification time of the session's store, for negative caching: a
-    /// failed model lookup is retried only after the store actually changed.
+    /// Modification time of the session's store (`max(store.db, store.db-wal)`),
+    /// for negative caching: a failed model lookup is retried only after either
+    /// the main DB or its WAL actually changed.
     pub(crate) fn store_mtime_for_session(&self, session_id: &str) -> Option<std::time::SystemTime> {
         let chat_dir = self.find_chat_dir(session_id)?;
-        std::fs::metadata(chat_dir.join("store.db"))
-            .ok()?
-            .modified()
+        let db_mtime = std::fs::metadata(chat_dir.join("store.db"))
             .ok()
+            .and_then(|m| m.modified().ok());
+        let wal_mtime = std::fs::metadata(chat_dir.join("store.db-wal"))
+            .ok()
+            .and_then(|m| m.modified().ok());
+        match (db_mtime, wal_mtime) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 }
 
@@ -502,10 +510,10 @@ fn json_ms(v: Option<&Value>) -> Option<u64> {
         .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
 }
 
-/// `lastUsedModel` when the store has it. Otherwise the model named by the
-/// `systemPromptFingerprint` still reachable from the latest root. A
-/// fingerprint left behind after a model switch, and no longer linked, is
-/// not the model this chat is using now.
+/// `lastUsedModel` when the store has it. Otherwise read the message JSON
+/// blobs referenced directly by `latestRootBlobId` (field 1) from newest to
+/// oldest and extract `content[].providerOptions.cursor.modelName` from the
+/// latest assistant message. Avoids any recursive blob-DAG walk.
 fn resolved_session_model(conn: &Connection, meta: &ChatMeta) -> Option<String> {
     if let Some(model) = meta
         .last_used_model
@@ -515,138 +523,51 @@ fn resolved_session_model(conn: &Connection, meta: &ChatMeta) -> Option<String> 
     {
         return Some(model.to_string());
     }
-    let root = meta.latest_root_blob_id.as_deref()?;
-    fingerprint_model_from_root(conn, root)
-}
-
-fn prompt_fingerprint_model(bytes: &[u8]) -> Option<String> {
-    const MARKER: &[u8] = b"systemPromptFingerprint";
-    const KEY: &[u8] = b"\"model\"";
-    let mut from = 0;
-    let mut found = None;
-    while let Some(rel) = bytes[from..]
-        .windows(MARKER.len())
-        .position(|window| window == MARKER)
-    {
-        let at = from + rel;
-        let end = bytes.len().min(at + 500);
-        if let Some(model) = json_string_after_key(&bytes[at..end], KEY) {
-            found = Some(model);
-        }
-        from = at + MARKER.len();
-        if from >= bytes.len() {
-            break;
-        }
-    }
-    found
-}
-
-/// `"model" <ws> : <ws> "<id>"` inside `window`, with the string value fully
-/// JSON-decoded (escapes included). An INCOMPLETE value — a backslash or the
-/// end of the window before the closing quote — is rejected outright: an
-/// escaped or window-cut id must never be persisted as a prefix of the real
-/// model.
-fn json_string_after_key(window: &[u8], key: &[u8]) -> Option<String> {
-    let rel = window.windows(key.len()).position(|item| item == key)?;
-    let mut i = rel + key.len();
-    while window.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    if window.get(i) != Some(&b':') {
-        return None;
-    }
-    i += 1;
-    while window.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    if window.get(i) != Some(&b'"') {
-        return None;
-    }
-    i += 1;
-    decode_json_string(window, i)
-}
-
-/// Decode the JSON string that starts just after the opening quote at `from`
-/// (an index into `window`). Returns `None` when the closing quote is not in
-/// the window, an escape is malformed, or the decoded text is not valid
-/// UTF-8 — anything short of a complete, well-formed string is not a model.
-fn decode_json_string(window: &[u8], from: usize) -> Option<String> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = from;
-    loop {
-        let byte = *window.get(i)?;
-        match byte {
-            b'"' => {
-                let text = String::from_utf8(out).ok()?;
-                return (!text.is_empty() && text.len() <= 100).then_some(text);
-            }
-            b'\\' => {
-                i += 1;
-                match *window.get(i)? {
-                    b'"' => out.push(b'"'),
-                    b'\\' => out.push(b'\\'),
-                    b'/' => out.push(b'/'),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0C),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'u' => {
-                        let hex = window.get(i + 1..i + 5)?;
-                        let code =
-                            u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-                        // Surrogate halves are not a scalar value; a model id
-                        // never needs one, and accepting half a pair would
-                        // produce mojibake, so reject.
-                        let ch = char::from_u32(u32::from(code))?;
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        i += 4;
-                    }
-                    _ => return None,
-                }
-                i += 1;
-            }
-            _ => {
-                out.push(byte);
-                i += 1;
+    let root_id = meta.latest_root_blob_id.as_deref()?;
+    let root_bytes = read_blob(conn, root_id)?;
+    let mut message_blob_ids = Vec::new();
+    for (no, val) in wire::Fields::new(&root_bytes) {
+        if no == 1 {
+            if let Some(id) = val.bytes().filter(|b| b.len() == 32) {
+                message_blob_ids.push(id.to_vec());
             }
         }
     }
-}
-
-/// How many blobs one model lookup will open. A session DAG is a few hundred
-/// blobs; the cap keeps a malformed cycle or a huge store from walking the
-/// whole file on every sidebar refresh.
-const FINGERPRINT_WALK_CAP: usize = 4_000;
-
-fn fingerprint_model_from_root(conn: &Connection, root: &[u8]) -> Option<String> {
-    let mut stack = vec![root.to_vec()];
-    let mut seen = HashSet::new();
-    let mut found = None;
-    while let Some(id) = stack.pop() {
-        if seen.len() >= FINGERPRINT_WALK_CAP || !seen.insert(id.clone()) {
-            continue;
-        }
-        let Some(bytes) = read_blob(conn, &id) else {
+    for blob_id in message_blob_ids.into_iter().rev() {
+        let Some(bytes) = read_blob(conn, &blob_id) else {
             continue;
         };
-        if let Some(model) = prompt_fingerprint_model(&bytes) {
-            found = Some(model);
-        }
-        let mut children = Vec::new();
-        for (_no, val) in wire::Fields::new(&bytes) {
-            if let Some(child) = val.bytes().filter(|child| child.len() == 32) {
-                children.push(child.to_vec());
-            }
-        }
-        // Reverse so the first field is walked first and a later field's
-        // fingerprint is the one that stays.
-        for child in children.into_iter().rev() {
-            stack.push(child);
+        if let Some(model) = assistant_json_model_name(&bytes) {
+            return Some(model);
         }
     }
-    found
+    None
+}
+
+fn assistant_json_model_name(bytes: &[u8]) -> Option<String> {
+    let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    if bytes[trimmed] != b'{' {
+        return None;
+    }
+    let obj: Value = serde_json::from_slice(&bytes[trimmed..]).ok()?;
+    if obj.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let content = obj.get("content")?.as_array()?;
+    for part in content.iter().rev() {
+        let Some(model) = part
+            .get("providerOptions")
+            .and_then(|po| po.get("cursor"))
+            .and_then(|c| c.get("modelName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 120)
+        else {
+            continue;
+        };
+        return Some(model.to_string());
+    }
+    None
 }
 
 fn read_blob(conn: &Connection, id: &[u8]) -> Option<Vec<u8>> {
@@ -2376,49 +2297,37 @@ mod tests {
     }
 
     #[test]
-    fn json_string_after_key_decodes_escapes_and_rejects_incomplete_values() {
-        // A plain value decodes as-is.
+    fn assistant_json_model_name_extracts_provider_options_and_rejects_malformed() {
+        let valid = br#"{"role":"assistant","content":[{"type":"text","text":"ok","providerOptions":{"cursor":{"modelName":"grok-4.7-xhigh-fast"}}}]}"#;
         assert_eq!(
-            json_string_after_key(br#""model": "grok-4.7""#, b"\"model\"").as_deref(),
-            Some("grok-4.7")
+            assistant_json_model_name(valid).as_deref(),
+            Some("grok-4.7-xhigh-fast")
         );
-        // Escapes decode to the real character, not a prefix cut at the
-        // backslash.
-        assert_eq!(
-            json_string_after_key(br#""model": "foo\"bar\"baz""#, b"\"model\"").as_deref(),
-            Some("foo\"bar\"baz")
-        );
-        assert_eq!(
-            json_string_after_key(br#""model": "a\/b\\c""#, b"\"model\"").as_deref(),
-            Some("a/b\\c")
-        );
-        // A window cut before the closing quote (or mid-escape) yields
-        // NOTHING — never a truncated "complete-looking" id.
-        assert!(json_string_after_key(br#""model": "grok-4"#, b"\"model\"").is_none());
-        assert!(json_string_after_key(br#""model": "grok\"#, b"\"model\"").is_none());
-        assert!(json_string_after_key(br#""model": "grok\u12"#, b"\"model\"").is_none());
-        // Non-string values and malformed escapes are not models.
-        assert!(json_string_after_key(br#""model": 42"#, b"\"model\"").is_none());
-        assert!(json_string_after_key(br#""model": "a\qb""#, b"\"model\"").is_none());
+        // Non-assistant role or missing modelName or malformed JSON yields None.
+        let tool = br#"{"role":"tool","content":[{"type":"tool-result","providerOptions":{"cursor":{"modelName":"grok-4.7"}}}]}"#;
+        assert!(assistant_json_model_name(tool).is_none());
+        assert!(assistant_json_model_name(br#"{"role":"assistant","content":"#).is_none());
     }
 
     #[test]
-    fn model_for_session_uses_the_fingerprint_still_linked_from_the_root() {
+    fn model_for_session_reads_latest_assistant_provider_options_from_root() {
         let tmp = tempfile::tempdir().unwrap();
         let chat_id = "0198c9aa-aaaa-bbbb-cccc-ddddeeeeffff";
         let chat_dir = tmp.path().join("chats").join("bucket").join(chat_id);
         std::fs::create_dir_all(&chat_dir).unwrap();
         let store = StoreBuilder::create(&chat_dir.join("store.db"));
 
-        let current = br#"{"systemPromptFingerprint":{"model":"grok-4.7"}}"#;
-        let current_id = store.put_blob_exact(&[0x11; 32], current);
-        // An earlier model still sitting in the store, but not linked from
-        // the latest root, must not become the sidebar chip.
-        let stale = br#"{"systemPromptFingerprint":{"model":"accounts/fireworks/models/kimi-k3"}}"#;
+        let older = br#"{"role":"assistant","content":[{"type":"text","text":"old","providerOptions":{"cursor":{"modelName":"grok-4.7"}}}]}"#;
+        let older_id = store.put_blob_exact(&[0x10; 32], older);
+        let newer = br#"{"role":"assistant","content":[{"type":"text","text":"new","providerOptions":{"cursor":{"modelName":"grok-4.7-xhigh-fast"}}}]}"#;
+        let newer_id = store.put_blob_exact(&[0x11; 32], newer);
+        // Unlinked blob in the store must never be scanned or picked up.
+        let stale = br#"{"role":"assistant","content":[{"type":"text","text":"stale","providerOptions":{"cursor":{"modelName":"stale-model"}}}]}"#;
         let _stale_id = store.put_blob_exact(&[0x22; 32], stale);
 
         let mut root = Vec::new();
-        field_bytes(30, &current_id, &mut root);
+        field_bytes(1, &older_id, &mut root);
+        field_bytes(1, &newer_id, &mut root);
         let root_id = store.put_blob_exact(&[0x33; 32], &root);
         store.put_meta(&serde_json::json!({
             "agentId": chat_id,
@@ -2430,7 +2339,7 @@ mod tests {
         let parser = CursorParser::with_base_dir(tmp.path().join("chats"));
         assert_eq!(
             parser.model_for_session(chat_id).as_deref(),
-            Some("grok-4.7")
+            Some("grok-4.7-xhigh-fast")
         );
     }
 

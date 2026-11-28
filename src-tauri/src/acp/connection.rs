@@ -2359,38 +2359,51 @@ async fn build_agent(
             // verbatim by the frontend catch block in
             // `src/contexts/acp-connections-context.tsx` to surface a
             // localized install prompt. Do not change the wording.
-            let cached =
-                crate::acp::binary_cache::find_best_cached_binary_for_agent(agent_type, cmd)?;
-            let (binary_path, cached_version) = match cached {
-                Some((path, cached_version)) => {
-                    if cached_version == registry_version {
-                        tracing::info!(
-                            "[ACP][{}] Using cached binary {cached_version}",
-                            meta.name
-                        );
-                    } else {
-                        tracing::info!(
-                            "[ACP][{}] Using cached binary {cached_version} (registry recommends {registry_version})",
-                            meta.name
-                        );
-                    }
-                    (path, Some(cached_version))
-                }
-                None => {
-                    let system =
-                        crate::commands::acp::resolve_system_agent_binary_for(agent_type, cmd)
-                        .ok_or_else(|| {
-                            AcpError::SdkNotInstalled(format!(
-                                "{} is not installed. Please install it in Agent Settings.",
+            let local_agy = (agent_type == AgentType::Antigravity)
+                .then(crate::acp::registry::find_local_agy_cli)
+                .flatten();
+
+            let (binary_path, cached_version, using_local_agy) = if let Some(agy_bin) = local_agy {
+                tracing::info!(
+                    "[ACP][{}] Using local official agy CLI at {}",
+                    meta.name,
+                    agy_bin.display()
+                );
+                (agy_bin, None, true)
+            } else {
+                let cached =
+                    crate::acp::binary_cache::find_best_cached_binary_for_agent(agent_type, cmd)?;
+                match cached {
+                    Some((path, cached_version)) => {
+                        if cached_version == registry_version {
+                            tracing::info!(
+                                "[ACP][{}] Using cached binary {cached_version}",
                                 meta.name
-                            ))
-                        })?;
-                    tracing::info!(
-                        "[ACP][{}] No cached binary; using system {} from PATH",
-                        meta.name,
-                        system.display()
-                    );
-                    (system, None)
+                            );
+                        } else {
+                            tracing::info!(
+                                "[ACP][{}] Using cached binary {cached_version} (registry recommends {registry_version})",
+                                meta.name
+                            );
+                        }
+                        (path, Some(cached_version), false)
+                    }
+                    None => {
+                        let system =
+                            crate::commands::acp::resolve_system_agent_binary_for(agent_type, cmd)
+                            .ok_or_else(|| {
+                                AcpError::SdkNotInstalled(format!(
+                                    "{} is not installed. Please install it in Agent Settings.",
+                                    meta.name
+                                ))
+                            })?;
+                        tracing::info!(
+                            "[ACP][{}] No cached binary; using system {} from PATH",
+                            meta.name,
+                            system.display()
+                        );
+                        (system, None, false)
+                    }
                 }
             };
 
@@ -2399,7 +2412,11 @@ async fn build_agent(
                 .map(|m| m.len())
                 .unwrap_or(0);
             let mut server = McpServerStdio::new(meta.name, &binary_str);
-            let mut cmd_args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            let mut cmd_args: Vec<String> = if using_local_agy {
+                vec!["acp".to_string()]
+            } else {
+                args.iter().map(|a| (*a).to_string()).collect()
+            };
             // Cursor's ROOT-level `--model <id>` flag precedes the `acp`
             // subcommand and sets the session's default model. Sourced from
             // the Cursor panel's default-model control (env_json key
@@ -2465,17 +2482,10 @@ async fn build_agent(
                 apply_cursor_env_policy(&mut merged_env, runtime_env);
             } else if agent_type == AgentType::Grok {
                 apply_grok_env_policy(&mut merged_env, runtime_env);
-            } else if agent_type == AgentType::Antigravity {
+            } else if agent_type == AgentType::Antigravity && !using_local_agy {
                 apply_antigravity_env_policy(&mut merged_env, runtime_env);
-                // Kept separate from the env policy above: the other
-                // `apply_*_env_policy`s are pure, and this one WRITES the
-                // server's settings.json. It has to happen before the spawn —
-                // the file is read during `session/new`, and without it that
-                // call fails with `Authentication required`.
-                //
-                // The report is for the settings panel, which runs the same
-                // sync at save time; here it is already in the log and must
-                // never block a launch, so it is deliberately dropped.
+                // Legacy `agy_acp_server.par` requires `settings.json` auth.type.
+                // Official `agy acp` reuses the logged-in Google account directly.
                 let _ = sync_antigravity_settings_file(runtime_env);
             }
             let env_key_list: Vec<&str> = merged_env.iter().map(|(k, _)| k.as_str()).collect();

@@ -477,6 +477,23 @@ pub async fn seed_model_if_empty_for_session(
     external_id: &str,
     model: &str,
 ) -> Result<bool, DbError> {
+    seed_model_if_empty_for_session_and_agent(
+        conn,
+        conversation_id,
+        AgentType::Cursor,
+        external_id,
+        model,
+    )
+    .await
+}
+
+pub async fn seed_model_if_empty_for_session_and_agent(
+    conn: &DatabaseConnection,
+    conversation_id: i32,
+    agent_type: AgentType,
+    external_id: &str,
+    model: &str,
+) -> Result<bool, DbError> {
     use sea_orm::sea_query::Expr;
     let model = model.trim();
     if model.is_empty() || external_id.trim().is_empty() {
@@ -487,7 +504,7 @@ pub async fn seed_model_if_empty_for_session(
         .filter(conversation::Column::Id.eq(conversation_id))
         .filter(conversation::Column::DeletedAt.is_null())
         .filter(conversation::Column::ExternalId.eq(external_id))
-        .filter(conversation::Column::AgentType.eq(AgentType::Cursor.as_wire().into_owned()))
+        .filter(conversation::Column::AgentType.eq(agent_type.as_wire().into_owned()))
         .filter(
             sea_orm::Condition::any()
                 .add(conversation::Column::Model.is_null())

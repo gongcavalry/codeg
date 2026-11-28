@@ -686,8 +686,11 @@ pub(crate) async fn verify_agent_installed(agent_type: AgentType) -> Result<(), 
             // surface "upgrade available" for stale caches via its own
             // version-badge flow. A user-installed CLI also counts, the same
             // fallback `build_agent` launches with.
-            let launchable = binary_cache::find_best_cached_binary_for_agent(agent_type, cmd)?
-                .is_some()
+            let local_agy = agent_type == AgentType::Antigravity
+                && registry::find_local_agy_cli().is_some();
+            let launchable = local_agy
+                || binary_cache::find_best_cached_binary_for_agent(agent_type, cmd)?
+                    .is_some()
                 || resolve_system_agent_binary_for(agent_type, cmd).is_some();
             if !launchable {
                 // INVARIANT: see note above — "is not installed" is a
@@ -12513,15 +12516,20 @@ pub(crate) async fn acp_get_agent_status_core(
             dir_entry,
             ..
         } => {
-            let mut detected = binary_cache::detect_installed_version(agent_type, cmd)
-                .ok()
-                .flatten();
-            // A system install is launchable via the connect path's PATH
-            // fallback, and the frontend gates connect on a non-null
-            // installed_version — report the probed system version so such an
-            // install isn't blocked as "not installed". Dir-tree agents
-            // (Cursor) keep their dedicated probe; everyone else (custom or
-            // built-in) goes through the per-agent probe cache.
+            let mut detected = if agent_type == AgentType::Antigravity {
+                if let Some(agy_bin) = registry::find_local_agy_cli() {
+                    system_probed_version(agent_type, &agy_bin, None).await
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if detected.is_none() {
+                detected = binary_cache::detect_installed_version(agent_type, cmd)
+                    .ok()
+                    .flatten();
+            }
             if detected.is_none() {
                 if dir_entry.is_some() {
                     detected = system_dir_agent_version(cmd).await;
@@ -12622,13 +12630,20 @@ pub(crate) async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgen
                 dir_entry,
                 ..
             } => {
-                let mut detected = binary_cache::detect_installed_version(agent_type, cmd)
-                    .ok()
-                    .flatten();
-                // Mirror the status path: a system install counts as installed
-                // (cached probes — no per-list subprocess after the first
-                // call). Without this, the list would also persist
-                // `installed_version = None` over the detected value.
+                let mut detected = if agent_type == AgentType::Antigravity {
+                    if let Some(agy_bin) = registry::find_local_agy_cli() {
+                        system_probed_version(agent_type, &agy_bin, None).await
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if detected.is_none() {
+                    detected = binary_cache::detect_installed_version(agent_type, cmd)
+                        .ok()
+                        .flatten();
+                }
                 if detected.is_none() {
                     if dir_entry.is_some() {
                         detected = system_dir_agent_version(cmd).await;

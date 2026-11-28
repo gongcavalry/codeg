@@ -333,17 +333,34 @@ pub(crate) async fn handle_event(
             else {
                 return Ok(());
             };
-            let (conversation_id, agent_type, external_id, last_text, claimed) = {
+            let (conversation_id, agent_type, external_id, last_text, config_model, claimed) = {
                 let mut snap = state_arc.write().await;
                 // Re-entrant for this worker: a retry of this same envelope
                 // claims again and goes on. Only a CLI run's fallback that
                 // already wrote this turn's status makes it skip.
                 let claimed = snap.claim_turn_status(envelope.seq, TurnStatusWriter::Lifecycle);
+                let config_model = snap.config_options.as_deref().and_then(|opts| {
+                    opts.iter().find_map(|opt| {
+                        let is_model = opt.category.as_deref() == Some("model")
+                            || opt.id.eq_ignore_ascii_case("model");
+                        if !is_model {
+                            return None;
+                        }
+                        match &opt.kind {
+                            crate::acp::types::SessionConfigKindInfo::Select(sel) => {
+                                let v = sel.current_value.trim();
+                                (!v.is_empty()).then(|| v.to_string())
+                            }
+                            _ => None,
+                        }
+                    })
+                });
                 (
                     snap.conversation_id,
                     snap.agent_type,
                     snap.external_id.clone(),
                     snap.last_assistant_text.clone(),
+                    config_model,
                     claimed,
                 )
             };
@@ -353,23 +370,19 @@ pub(crate) async fn handle_event(
             let Some(cid) = conversation_id else {
                 return Ok(());
             };
-            // The turn status goes out FIRST: it carries only the id and the
-            // status, and a Cursor row with no model would otherwise wait on
-            // database reads plus a store walk of up to 4,000 blobs before the
-            // client learns the turn completed. The model arrives through its
-            // own upsert right after.
+            // The turn status goes out FIRST before any model DB write.
             if claimed {
                 write_turn_status(db_conn, &state_arc, &emitter, cid, stop_reason).await?;
             }
-            // Cursor does not put the model on the conversation row. The
-            // store has it once the turn is written; copy it onto the chip so
-            // the sidebar letter appears without reopening the conversation.
+            // Write the active session's model from in-memory config_options
+            // without reopening disk store.db at turn completion.
             crate::commands::conversations::remember_cursor_session_model(
                 db_conn,
                 &emitter,
                 cid,
                 agent_type,
                 external_id.as_deref(),
+                config_model.as_deref(),
             )
             .await;
 

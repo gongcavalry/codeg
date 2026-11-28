@@ -673,62 +673,66 @@ async fn check_binary_environment(
     // but still pass — the Settings page's version-badge flow is the
     // canonical place to surface "upgrade available".
     if platform_supported {
-        let cache_check = match binary_cache::find_best_cached_binary_for_agent(agent_type, cmd) {
-            Ok(Some((_, cached_version))) => {
-                let message = if cached_version == version {
-                    "Binary is cached locally".to_string()
-                } else {
-                    format!("Binary {cached_version} is cached locally (recommended: {version})")
-                };
-                CheckItem {
+        let local_agy = (agent_type == AgentType::Antigravity)
+            .then(registry::find_local_agy_cli)
+            .flatten();
+        let cache_check = if let Some(agy_bin) = local_agy {
+            CheckItem {
+                check_id: "binary_cached".into(),
+                label: "Local official CLI".into(),
+                status: CheckStatus::Pass,
+                message: format!("Using local official agy CLI at {}", agy_bin.display()),
+                fixes: vec![],
+            }
+        } else {
+            match binary_cache::find_best_cached_binary_for_agent(agent_type, cmd) {
+                Ok(Some((_, cached_version))) => {
+                    let message = if cached_version == version {
+                        "Binary is cached locally".to_string()
+                    } else {
+                        format!(
+                            "Binary {cached_version} is cached locally (recommended: {version})"
+                        )
+                    };
+                    CheckItem {
+                        check_id: "binary_cached".into(),
+                        label: "Binary cache".into(),
+                        status: CheckStatus::Pass,
+                        message,
+                        fixes: vec![],
+                    }
+                }
+                Ok(None)
+                    if crate::commands::acp::resolve_system_agent_binary_for(agent_type, cmd)
+                        .is_some() =>
+                {
+                    CheckItem {
+                        check_id: "binary_cached".into(),
+                        label: "Binary cache".into(),
+                        status: CheckStatus::Pass,
+                        message: format!(
+                            "Using the system-installed {cmd} (codeg-managed download also available)"
+                        ),
+                        fixes: vec![],
+                    }
+                }
+                Ok(None) => CheckItem {
                     check_id: "binary_cached".into(),
                     label: "Binary cache".into(),
-                    status: CheckStatus::Pass,
-                    message,
+                    status: CheckStatus::Warn,
+                    message:
+                        "Binary is not installed. Download it from Agent Settings before connecting."
+                            .into(),
                     fixes: vec![],
-                }
-            }
-            // A user-installed CLI is launchable as-is, so report ready
-            // instead of a misleading warn.
-            //
-            // This used to be gated on `binary_dir_entry(..).is_some()`, i.e.
-            // dir-tree agents only (Cursor). That made preflight STRICTER than
-            // the thing it predicts: `build_agent` falls back to a system
-            // binary for every Binary agent, dir-tree or not, so a working
-            // `opencode` on PATH connected fine while this check called it not
-            // installed. `dir_entry` describes the shape of the archive codeg
-            // downloads; it says nothing about whether a system binary can be
-            // launched.
-            Ok(None)
-                if crate::commands::acp::resolve_system_agent_binary_for(agent_type, cmd)
-                    .is_some() =>
-            {
-                CheckItem {
+                },
+                Err(_) => CheckItem {
                     check_id: "binary_cached".into(),
                     label: "Binary cache".into(),
-                    status: CheckStatus::Pass,
-                    message: format!(
-                        "Using the system-installed {cmd} (codeg-managed download also available)"
-                    ),
+                    status: CheckStatus::Warn,
+                    message: "Cannot determine binary cache path".into(),
                     fixes: vec![],
-                }
+                },
             }
-            Ok(None) => CheckItem {
-                check_id: "binary_cached".into(),
-                label: "Binary cache".into(),
-                status: CheckStatus::Warn,
-                message:
-                    "Binary is not installed. Download it from Agent Settings before connecting."
-                        .into(),
-                fixes: vec![],
-            },
-            Err(_) => CheckItem {
-                check_id: "binary_cached".into(),
-                label: "Binary cache".into(),
-                status: CheckStatus::Warn,
-                message: "Cannot determine binary cache path".into(),
-                fixes: vec![],
-            },
         };
         checks.push(cache_check);
     }
