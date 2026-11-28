@@ -2900,7 +2900,7 @@ mod tests {
             rusqlite::params![
                 conv_id,
                 "优化工作台性能",
-                r#"["file:///Users/liling/bc-tools/%E4%B8%AD%E6%96%87"]"#,
+                r#"["file:///Users/dev/workspace/%E4%B8%AD%E6%96%87"]"#,
                 6_i64,
                 "2026-11-28 00:10:00.123456+00:00",
                 "2026-11-28 00:05:00.000000+00:00",
@@ -2943,7 +2943,7 @@ mod tests {
         assert_eq!(list[0].title.as_deref(), Some("优化工作台性能"));
         assert_eq!(
             list[0].folder_path.as_deref(),
-            Some("/Users/liling/bc-tools/中文")
+            Some("/Users/dev/workspace/中文")
         );
         assert_eq!(list[0].model.as_deref(), Some("gemini-4-carbon-high"));
 

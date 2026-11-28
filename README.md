@@ -1,46 +1,33 @@
-> **这是 [spacering-net/codeg](https://github.com/spacering-net/codeg) 的纯 Rust 原生桌面分支（`bc-rust-native`，基于 `bc` 分支重构）。**
+> ### 关于 `bc-rust-native` 分支（基于上游 Codeg 底座的纯 Rust GPUI 轻量原生探索） / About the `bc-rust-native` Branch
 >
-> ### `bc-rust-native` 纯 Rust 原生版核心改造（2026-11-28 · GPUI 引擎版）
+> **致谢与初衷 · Attribution & Intent**
 >
-> - **彻底移除 Tauri + WebView + Next.js/React 前端**：新建独立纯 Rust GPUI 桌面包 `src-gpui/`（采用 Zed 同款 `gpui-kit 0.11`：macOS Metal GPU 硬件加速 + Apple CoreText 原生 `PingFang SC` / `Menlo` 字体 + `TextView::markdown` 富文本与 Syntect 代码高亮 + Lucide 矢量图标 + 原生 `NSTextInputClient` 中文输入法），完全消除网页 DOM 重排卡顿与 `WebKit.framework` 依赖（`otool -L` 零 WebKit 链接，运行时 0 个 `WebKit` 辅助进程，`.app` 包体 75MB，驻留 RSS 约 125–155MB）。
-> - **简洁原生界面与多主题一键切换**：默认采用贴近 Codeg 原版 / Antigravity 的极简桌面浅色界面（`14.5px` 正文 / `13.5px` 侧栏行、`3px` 左侧选中竖条与高对比胶囊高亮、按需显示星标、`最近`/`按目录`切换、直接打开项目目录无需强制别名），右上角支持 **`浅色` | `深色` | `护眼大字`**（`#f3ede0` 暖米黄纸底 + `19px` 大字，个人选择本地持久化于 `<CODEG_DATA_DIR>/ui-appearance.json`，不侵入仓库默认值）及 `A-`/`A+`/`Cmd+=/-/0` 缩放。
-> - **块级虚拟滚动引擎**：`src-gpui/src/feed.rs` 采用 `MessageScroller`（底层 `gpui::ListState` 可变高度虚拟滚动），将相邻工具调用与输出自动配对并提炼单行人类可读摘要，**保持全量“始终展开思考过程与工具调用卡片”不折叠**，仅布局绘制视口内条目。
-> - **根治 Cursor 4,000-blob 磁盘扫描瓶颈**：移除 `parsers/cursor.rs` 的 `fingerprint_model_from_root` 全盘扫描，改为读取 `lastUsedModel` 并沿 `latestRootBlobId` 逆向仅查最近 Assistant JSON 消息，同时支持 TurnComplete 内存态 `config_options` 模型回写与 WAL mtime 负缓存。
-> - **一等公民接入 Google Antigravity (`agy`)**：`acp/registry.rs` 与 `acp/connection.rs` 自动识别本机 `agy` CLI 并经 `agy acp` 原生 stdio 建连（保留现有登录态，支持完整 27 模型选择）；`parsers/antigravity.rs` 扩展只读解析 `~/.gemini/antigravity` 与 `~/.gemini/antigravity-cli` 双目录的 `conversation_summaries.db` 与 `transcript.jsonl`。
+> 这不是为了替代上游，而是基于上游 **[spacering-net/codeg](https://github.com/spacering-net/codeg)**（Apache-2.0）底座做的一次轻量原生前端探索与个人学习分享。上游设计非常扎实，我日常重度依赖它工作，此前也陆续向主仓提交并合入过几项小修补（如 `#771`、`#772`、`#1103`、`#1104`）。代码底座的功劳全部归于上游作者；如果上游或社区觉得这个分支里有值得借鉴的地方（例如 GPUI 虚拟滚动、Cursor 模型扫描优化、Antigravity 接入），随时欢迎交流，我也很乐意继续拆分独立 PR 回馈主仓。
 >
-> #### 编译纯 Rust GPUI 原生桌面端（不依赖 Node / pnpm / Tauri）
+> *This experimental branch builds gratefully on top of upstream [spacering-net/codeg](https://github.com/spacering-net/codeg) (Apache-2.0). The goal is never to replace upstream—all architectural credit belongs to the upstream maintainers—but to thank them and share an experiment with anyone who also runs into long-session WebView lag. (Previously contributed small upstream fixes such as `#771`, `#772`, `#1103`, `#1104`.) Whenever upstream wants standalone pieces from here, we are happy to split and contribute them back.*
+>
+> **为什么要做这个分支 · Why We Built This**
+>
+> 我并不是专业程序员。平时我习惯保持“始终展开思考过程和工具调用”来阅读完整推理链，但原版基于 Tauri + WebView + React 的界面在长会话连续跑一段时间后，成百上千个高亮代码、思考块与工具卡片同时挂在网页 DOM 中，流式输出会频繁触发重排、掉帧和内存膨胀；加上早期 Cursor 会话回补在部分场景会遍历大量磁盘 SQLite blob，久用之后会越来越卡。因此我保留了上游原本就很稳健的 Rust 核心层（`src-tauri` `codeg_lib`：数据库、ACP 协议栈、解析器、CLI/MCP），尝试把前端直接换成 Zed 编辑器同款的纯 Rust **GPUI（`src-gpui/`）**。
+>
+> *During heavy daily usage—especially with thinking blocks and tool cards kept expanded—the WebView + React DOM grows large and streaming triggers frequent reflows, leading to lag and multi-GB memory growth over time (alongside legacy SQLite blob scans on large Cursor histories). Rather than leaving Codeg, we kept upstream's solid Rust backend (`codeg_lib`: DB, ACP, parsers, CLI/MCP) and built a lightweight pure-Rust **GPUI (`src-gpui/`)** UI.*
+>
+> **核心改动与定位边界 · What Changed & Scope**
+>
+> - **纯 Rust 原生渲染（`src-gpui/`）**：基于 `gpui-kit 0.11`（macOS Metal GPU + Apple CoreText 原生字体 + `TextView::markdown` / Syntect 高亮 + Lucide 矢量图标 + 原生中文输入法 `NSTextInputClient`），完全去掉 `WebKit` 辅助进程，通过 `MessageScroller` 变高虚拟滚动在保持思考/工具全展开的前提下降低卡顿（实测运行内存约 `120–150 MB`、零 `WebKit` 子进程）。
+> - **克制清晰的默认外观 + 护眼大字可切换**：默认提供贴近原版 / Antigravity 的极简 **浅色（Light）** 与 **VS Code Dark Modern 深色（Dark）** 界面（`3px` 左侧选中竖条与高对比选中行），并额外内置可一键切换、仅保存在本地数据目录的 **19px 暖米黄护眼大字（EyeCare）** 模式。
+> - **Antigravity (`agy`) 原生支持**：在 `acp/` 中自动识别本地 `agy` CLI 经 `agy acp` 原生 stdio 建连（保留原有登录态），并在 `parsers/antigravity.rs` 增加 `~/.gemini/antigravity` 与 `~/.gemini/antigravity-cli` 只读历史解析。
+> - **Cursor 扫盘优化**：移除 `parsers/cursor.rs` 最多 4,000 个 blob 的遍历扫描，改读 `lastUsedModel` 并沿 `latestRootBlobId` 逆向读取最近消息与内存态 `config_options`。
+> - **坦诚说明适用范围（Intentional Scope）**：`src-gpui/` 当前只聚焦于**高频多 Agent 对话与历史阅读**，有意省去了上游完整的内置终端（xterm）、文件树/Monaco 编辑器、Git 提交面板、Canvas 等重型工作台模块。需要全功能工作台请直接使用上游官方版本。
+>
+> #### 本地编译纯 Rust 原生桌面端 / Build from Source (macOS, no Node / pnpm needed)
 > ```sh
-> CARGO_TARGET_DIR=$(pwd)/src-tauri/target RUSTUP_TOOLCHAIN=1.99.0 cargo build --manifest-path src-gpui/Cargo.toml --release --bin codeg-native
-> RUSTUP_TOOLCHAIN=1.99.0 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features "cli-bin,mcp-bin" --bin codeg-cli --bin codeg-mcp
+> # Requires Rust 2024 edition (rustc >= 1.85)
+> CARGO_TARGET_DIR=$(pwd)/src-tauri/target cargo build --manifest-path src-gpui/Cargo.toml --release --bin codeg-native
+> cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features "cli-bin,mcp-bin" --bin codeg-cli --bin codeg-mcp
 > ```
 >
 > ---
->
-> **原 `bc` 分支说明（[spacering-net/codeg](https://github.com/spacering-net/codeg) 个人下游分支）：**
->
-> **为什么有这个 fork**
->
-> 上游 Codeg 是一个非常优秀的多智能体编程工作台，代码组织清晰、基于开源协议（Apache 2.0）非常容易修改——这是它能被这样使用的前提，感谢上游作者。
->
-> 我不是程序员。读这个项目的代码、改这个项目的界面的过程，本身就是我在学习程序开发。我之前的日常使用环境是 DSH（我们自己内部的一套工作台），用得很顺手，所以我更喜欢 DSH 的交互风格。这个 fork 就是我的「开发板」：把我之前在 DSH 上沉淀的交互逻辑和写法，搬到 Codeg 这个更优秀的底座上，自己维护、自己用。
->
-> **维护方式**：持续跟随上游。上游出新版本，就把新东西合并进 `bc` 分支（`main` 只跟踪上游，不放私人改动）；我们改出的东西里通用性强的，会整理成 PR 回捐上游（已 merged：#771；在途：#1103、#1104）。
->
-> **目前这块开发板上的改动**（`git log v0.42.0..bc`）：
->
-> - 侧栏：文件夹 / 最近 双视图切换；单击直接打开会话；双击重命名
-> - 会话行：DSH 风格模型缩写徽章（GK/K3/DS…）+ 目录缩写徽章（工具/电商…）
-> - 「关注」星星：标题后的纯标记，不挪位置；「不显示」：从最近视图隐藏（非归档）
-> - 消息区：用户提示跳转栏（上一条/下一条/回到底部）
-> - 中文标题保护：英文自动摘要绝不覆盖中文标题
-> - Cursor 会话从指纹回补模型名
-> - DSH 风格外观与布局若干
->
-> 改动的完整记录（中文）：`tools/codeg1/更改记录.md`（私有仓库侧）；构建本机 app（CodeG1）的流程也在其中。
->
-> ---
->
-> **This is a personal downstream fork of [spacering-net/codeg](https://github.com/spacering-net/codeg) (branch `bc`).** Upstream is excellent and a pleasure to modify; this fork is my learning/dev board where I port the interaction style I'm used to (from our internal DSH workspace) onto it, continuously merging upstream releases. Generally useful fixes are offered back as PRs. All credit for the project itself goes to upstream.
 
 <h1 align="center">
   <a href="https://docs.codeg.app"><img src="./public/icon.svg" alt="Codeg logo" width="64" align="absmiddle" /></a> Codeg

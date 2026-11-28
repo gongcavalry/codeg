@@ -52,7 +52,7 @@ describe("hasChineseFolderMark", () => {
   })
 
   it("rejects latin-only or single-CJK names", () => {
-    expect(hasChineseFolderMark("bc-tools")).toBe(false)
+    expect(hasChineseFolderMark("my-project")).toBe(false)
     expect(hasChineseFolderMark("工")).toBe(false)
     expect(hasChineseFolderMark("")).toBe(false)
     expect(hasChineseFolderMark(null)).toBe(false)
