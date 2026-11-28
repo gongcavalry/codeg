@@ -44,6 +44,14 @@ impl AppearanceMode {
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
     }
+
+    pub fn mode_slug(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::EyeCare => "eyecare",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +109,7 @@ pub struct UiPalette {
     pub sidebar_active_border: Hsla,
     pub card: Hsla,
     pub composer_bg: Hsla,
+    pub input_bg: Hsla,
     pub muted: Hsla,
     pub user_bubble: Hsla,
     pub seg_bg: Hsla,
@@ -144,6 +153,7 @@ impl UiPalette {
                 sidebar_active_border: rgb(0xd8dadd).into(),
                 card: rgb(0xf8f8f9).into(),
                 composer_bg: rgb(0xffffff).into(),
+                input_bg: rgb(0xffffff).into(),
                 muted: rgb(0xf1f2f4).into(),
                 user_bubble: rgb(0xf2f3f5).into(),
                 seg_bg: rgb(0xeff0f3).into(),
@@ -174,43 +184,44 @@ impl UiPalette {
                 scrollbar_thumb_hover: rgba(0x6b728099).into(),
             },
             AppearanceMode::Dark => Self {
-                canvas: rgb(0x212121).into(),
-                header_bg: rgb(0x212121).into(),
-                sidebar: rgb(0x171717).into(),
-                sidebar_hover: rgb(0x232323).into(),
-                sidebar_active: rgb(0x2c2c2c).into(),
-                sidebar_active_bar: rgb(0xe5e5e5).into(),
-                sidebar_active_border: rgb(0x3b3b3b).into(),
-                card: rgb(0x262626).into(),
-                composer_bg: rgb(0x2f2f2f).into(),
-                muted: rgb(0x191919).into(),
-                user_bubble: rgb(0x2f2f2f).into(),
-                seg_bg: rgb(0x181818).into(),
-                seg_thumb_bg: rgb(0x2f2f2f).into(),
-                seg_thumb_border: rgb(0x424242).into(),
-                ink: rgb(0xe5e5e5).into(),
-                ink_secondary: rgb(0xb4b4b4).into(),
-                ink_muted: rgb(0x8e8e8e).into(),
-                thinking_rail: rgb(0x3a3a3a).into(),
-                border: rgb(0x363636).into(),
+                canvas: rgb(0x1f1f1f).into(),
+                header_bg: rgb(0x1f1f1f).into(),
+                sidebar: rgb(0x181818).into(),
+                sidebar_hover: rgb(0x2a2d2e).into(),
+                sidebar_active: rgb(0x37373d).into(),
+                sidebar_active_bar: rgb(0xd4d4d4).into(),
+                sidebar_active_border: rgb(0x45454d).into(),
+                card: rgb(0x252526).into(),
+                composer_bg: rgb(0x2b2b2b).into(),
+                input_bg: rgb(0x2b2b2b).into(),
+                muted: rgb(0x181818).into(),
+                user_bubble: rgb(0x2b2b2b).into(),
+                seg_bg: rgb(0x222222).into(),
+                seg_thumb_bg: rgb(0x37373d).into(),
+                seg_thumb_border: rgb(0x484850).into(),
+                ink: rgb(0xd4d4d4).into(),
+                ink_secondary: rgb(0x9d9d9d).into(),
+                ink_muted: rgb(0x767676).into(),
+                thinking_rail: rgb(0x3c3c3c).into(),
+                border: rgb(0x3c3c3c).into(),
                 border_subtle: rgb(0x2b2b2b).into(),
-                primary: rgb(0xe5e5e5).into(),
-                primary_hover: rgb(0xf0f0f0).into(),
-                primary_active: rgb(0xd4d4d4).into(),
-                primary_fg: rgb(0x171717).into(),
-                accent_soft: rgb(0x2a2a2a).into(),
-                send_bg: rgb(0x3468b8).into(),
-                send_hover: rgb(0x4177ca).into(),
-                send_fg: rgb(0xf2f5f9).into(),
-                star_amber: rgb(0xe09f3e).into(),
-                pending_review: rgb(0xa3a3a3).into(),
-                in_progress: rgb(0xe09f3e).into(),
+                primary: rgb(0xd4d4d4).into(),
+                primary_hover: rgb(0xe0e0e0).into(),
+                primary_active: rgb(0xc0c0c0).into(),
+                primary_fg: rgb(0x181818).into(),
+                accent_soft: rgb(0x2a2d2e).into(),
+                send_bg: rgb(0x0078d4).into(),
+                send_hover: rgb(0x026ec1).into(),
+                send_fg: rgb(0xffffff).into(),
+                star_amber: rgb(0xcca700).into(),
+                pending_review: rgb(0x9d9d9d).into(),
+                in_progress: rgb(0xcca700).into(),
                 success: rgb(0x3fb950).into(),
-                error: rgb(0xf85149).into(),
-                error_bg: rgb(0x321c1d).into(),
-                selection: rgba(0x3468b866).into(),
-                scrollbar_thumb: rgba(0x73737366).into(),
-                scrollbar_thumb_hover: rgba(0xa3a3a399).into(),
+                error: rgb(0xf14c4c).into(),
+                error_bg: rgb(0x331c1c).into(),
+                selection: rgba(0x264f78aa).into(),
+                scrollbar_thumb: rgba(0x79797966).into(),
+                scrollbar_thumb_hover: rgba(0x646464b3).into(),
             },
             AppearanceMode::EyeCare => Self {
                 canvas: rgb(0xf3ede0).into(),
@@ -222,6 +233,7 @@ impl UiPalette {
                 sidebar_active_border: rgb(0xcbb998).into(),
                 card: rgb(0xfaf6ec).into(),
                 composer_bg: rgb(0xfaf6ec).into(),
+                input_bg: rgb(0xfaf6ec).into(),
                 muted: rgb(0xebe2d0).into(),
                 user_bubble: rgb(0xe8dcc6).into(),
                 seg_bg: rgb(0xdfd4be).into(),
@@ -449,6 +461,13 @@ pub fn apply_theme(cx: &mut App, mode: AppearanceMode, offset_px: f32) {
         c.scrollbar = p.canvas;
         c.scrollbar_thumb = p.scrollbar_thumb;
         c.scrollbar_thumb_hover = p.scrollbar_thumb_hover;
+
+        // Ensure Input / Textarea / Code editor background matches the active theme
+        // instead of leaking default-theme.json's `#0a0a0a` OLED black or `#ffffff`.
+        let hl = std::sync::Arc::make_mut(&mut theme.highlight_theme);
+        hl.style.editor_background = Some(p.input_bg);
+        hl.style.editor_foreground = Some(p.ink);
+        hl.style.editor_active_line = Some(p.card);
     });
 }
 
@@ -509,10 +528,12 @@ mod tests {
         let p = UiPalette::for_mode(AppearanceMode::Dark);
         let canvas: Rgba = p.canvas.into();
         let sidebar: Rgba = p.sidebar.into();
+        let input_bg: Rgba = p.input_bg.into();
         let ink: Rgba = p.ink.into();
-        assert!(canvas.r > 0.12, "dark canvas must not be harsh OLED near-black");
-        assert!(canvas.r > sidebar.r, "sidebar must be recessed darker than main canvas");
+        assert!(canvas.r > 0.11, "dark canvas must match VS Code Dark Modern #1f1f1f");
+        assert!(canvas.r > sidebar.r, "sidebar must be recessed darker (#181818) than canvas");
+        assert!(input_bg.r > 0.15, "input_bg must be #2b2b2b, never #0a0a0a black hole");
         assert!((canvas.r - canvas.b).abs() < 0.005, "dark canvas must be pure neutral charcoal");
-        assert!(ink.r <= 0.91, "dark ink must be soft off-white to prevent halation glare");
+        assert!(ink.r <= 0.85, "dark ink must be #d4d4d4 preventing halation glare");
     }
 }

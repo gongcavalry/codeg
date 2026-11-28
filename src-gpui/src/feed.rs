@@ -29,7 +29,7 @@ use crate::badges::{
     agent_display_name, agent_icon, format_plain_duration, format_plain_tokens,
     summarize_tool_call,
 };
-use crate::theme::{UiPalette, UiTypography};
+use crate::theme::{AppearanceMode, UiPalette, UiTypography};
 
 const COLLAPSED_LONG_OUTPUT_HEAD: usize = 14;
 const COLLAPSED_LONG_OUTPUT_TAIL: usize = 4;
@@ -432,6 +432,7 @@ pub fn truncate_tool_output(raw: &str, expanded: bool) -> (String, usize, bool) 
 pub fn render_feed_row(
     idx: usize,
     row: &FeedRow,
+    mode: AppearanceMode,
     palette: &UiPalette,
     typo: &UiTypography,
     expanded_outputs: &HashSet<String>,
@@ -440,6 +441,7 @@ pub fn render_feed_row(
     on_toggle_input: impl Fn(String, usize, &mut Window, &mut App) + 'static,
     on_notify: impl Fn(SharedString, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let mode_slug = mode.mode_slug();
     let inner = match row {
         FeedRow::UserTurn { text } => div()
             .w_full()
@@ -457,7 +459,11 @@ pub fn render_feed_row(
                     .line_height(gpui_kit::relative(1.6))
                     .text_color(palette.ink)
                     .child(
-                        TextView::markdown(("user-md", idx), text.clone()).selectable(true),
+                        TextView::markdown(
+                            ElementId::Name(format!("user-md-{mode_slug}-{idx}").into()),
+                            text.clone(),
+                        )
+                        .selectable(true),
                     ),
             )
             .into_any_element(),
@@ -545,7 +551,11 @@ pub fn render_feed_row(
                     .line_height(gpui_kit::relative(1.58))
                     .text_color(palette.ink_muted)
                     .child(
-                        TextView::markdown(("think-md", idx), text.clone()).selectable(true),
+                        TextView::markdown(
+                            ElementId::Name(format!("think-md-{mode_slug}-{idx}").into()),
+                            text.clone(),
+                        )
+                        .selectable(true),
                     ),
             )
             .into_any_element(),
@@ -772,7 +782,11 @@ pub fn render_feed_row(
                         .line_height(gpui_kit::relative(1.65))
                         .text_color(palette.ink)
                         .child(
-                            TextView::markdown(("asst-md", idx), markdown.clone()).selectable(true),
+                            TextView::markdown(
+                                ElementId::Name(format!("asst-md-{mode_slug}-{idx}").into()),
+                                markdown.clone(),
+                            )
+                            .selectable(true),
                         ),
                 )
                 .child(

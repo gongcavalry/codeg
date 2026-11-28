@@ -1238,6 +1238,7 @@ impl Render for CodegWorkspace {
                     render_feed_row(
                         idx,
                         row,
+                        cur_mode,
                         &palette,
                         &typo,
                         &expanded_out_snap,
