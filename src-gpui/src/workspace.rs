@@ -1013,11 +1013,10 @@ impl Render for CodegWorkspace {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
                     // Left: breadcrumb folder / title + subtle stats or transient toast
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
                             .flex()
                             .items_center()
@@ -1121,6 +1120,14 @@ impl Render for CodegWorkspace {
                                     )
                                 })
                             }),
+                    )
+                    // Flexible empty spacer acts as window drag handle without touching buttons
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(20.))
+                            .h(px(32.))
+                            .window_control_area(gpui_kit::WindowControlArea::Drag),
                     )
                     // Right: [浅色 | 深色 | 护眼大字] neutral segmented pill + A- / A+ + icon New chat
                     .child(

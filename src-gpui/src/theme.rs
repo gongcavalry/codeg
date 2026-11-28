@@ -174,43 +174,43 @@ impl UiPalette {
                 scrollbar_thumb_hover: rgba(0x6b728099).into(),
             },
             AppearanceMode::Dark => Self {
-                canvas: rgb(0x131416).into(),
-                header_bg: rgb(0x131416).into(),
-                sidebar: rgb(0x17181b).into(),
-                sidebar_hover: rgb(0x212328).into(),
-                sidebar_active: rgb(0x272930).into(),
-                sidebar_active_bar: rgb(0xf4f4f5).into(),
-                sidebar_active_border: rgb(0x363942).into(),
-                card: rgb(0x1a1b1f).into(),
-                composer_bg: rgb(0x1b1d22).into(),
-                muted: rgb(0x212329).into(),
-                user_bubble: rgb(0x23252c).into(),
-                seg_bg: rgb(0x1e2025).into(),
-                seg_thumb_bg: rgb(0x2c2f37).into(),
-                seg_thumb_border: rgb(0x3c404a).into(),
-                ink: rgb(0xf4f4f5).into(),
-                ink_secondary: rgb(0xa1a1aa).into(),
-                ink_muted: rgb(0x71717a).into(),
-                thinking_rail: rgb(0x32353e).into(),
-                border: rgb(0x292b32).into(),
-                border_subtle: rgb(0x202228).into(),
-                primary: rgb(0xe4e4e7).into(),
-                primary_hover: rgb(0xf4f4f5).into(),
-                primary_active: rgb(0xd4d4d8).into(),
-                primary_fg: rgb(0x18181b).into(),
-                accent_soft: rgb(0x25272e).into(),
-                send_bg: rgb(0x3b82f6).into(),
-                send_hover: rgb(0x2563eb).into(),
-                send_fg: rgb(0xffffff).into(),
-                star_amber: rgb(0xf59e0b).into(),
-                pending_review: rgb(0xa1a1aa).into(),
-                in_progress: rgb(0xf59e0b).into(),
-                success: rgb(0x22c55e).into(),
-                error: rgb(0xef4444).into(),
-                error_bg: rgb(0x2c1618).into(),
-                selection: rgba(0x52525b88).into(),
-                scrollbar_thumb: rgba(0x71717a66).into(),
-                scrollbar_thumb_hover: rgba(0xa1a1aa99).into(),
+                canvas: rgb(0x212121).into(),
+                header_bg: rgb(0x212121).into(),
+                sidebar: rgb(0x171717).into(),
+                sidebar_hover: rgb(0x232323).into(),
+                sidebar_active: rgb(0x2c2c2c).into(),
+                sidebar_active_bar: rgb(0xe5e5e5).into(),
+                sidebar_active_border: rgb(0x3b3b3b).into(),
+                card: rgb(0x262626).into(),
+                composer_bg: rgb(0x2f2f2f).into(),
+                muted: rgb(0x191919).into(),
+                user_bubble: rgb(0x2f2f2f).into(),
+                seg_bg: rgb(0x181818).into(),
+                seg_thumb_bg: rgb(0x2f2f2f).into(),
+                seg_thumb_border: rgb(0x424242).into(),
+                ink: rgb(0xe5e5e5).into(),
+                ink_secondary: rgb(0xb4b4b4).into(),
+                ink_muted: rgb(0x8e8e8e).into(),
+                thinking_rail: rgb(0x3a3a3a).into(),
+                border: rgb(0x363636).into(),
+                border_subtle: rgb(0x2b2b2b).into(),
+                primary: rgb(0xe5e5e5).into(),
+                primary_hover: rgb(0xf0f0f0).into(),
+                primary_active: rgb(0xd4d4d4).into(),
+                primary_fg: rgb(0x171717).into(),
+                accent_soft: rgb(0x2a2a2a).into(),
+                send_bg: rgb(0x3468b8).into(),
+                send_hover: rgb(0x4177ca).into(),
+                send_fg: rgb(0xf2f5f9).into(),
+                star_amber: rgb(0xe09f3e).into(),
+                pending_review: rgb(0xa3a3a3).into(),
+                in_progress: rgb(0xe09f3e).into(),
+                success: rgb(0x3fb950).into(),
+                error: rgb(0xf85149).into(),
+                error_bg: rgb(0x321c1d).into(),
+                selection: rgba(0x3468b866).into(),
+                scrollbar_thumb: rgba(0x73737366).into(),
+                scrollbar_thumb_hover: rgba(0xa3a3a399).into(),
             },
             AppearanceMode::EyeCare => Self {
                 canvas: rgb(0xf3ede0).into(),
@@ -373,7 +373,7 @@ pub fn apply_theme(cx: &mut App, mode: AppearanceMode, offset_px: f32) {
         c.foreground = p.ink;
         c.group_box = p.card;
         c.group_box_foreground = p.ink;
-        c.popover = p.card;
+        c.popover = p.composer_bg;
         c.popover_foreground = p.ink;
 
         c.sidebar = p.sidebar;
@@ -502,5 +502,17 @@ mod tests {
             assert!(delta_bg > 0.08, "active row background must stand out in {mode:?}");
             assert!(delta_bar > 0.3, "active bar accent must stand out in {mode:?}");
         }
+    }
+
+    #[test]
+    fn standard_dark_palette_is_neutral_and_glare_free() {
+        let p = UiPalette::for_mode(AppearanceMode::Dark);
+        let canvas: Rgba = p.canvas.into();
+        let sidebar: Rgba = p.sidebar.into();
+        let ink: Rgba = p.ink.into();
+        assert!(canvas.r > 0.12, "dark canvas must not be harsh OLED near-black");
+        assert!(canvas.r > sidebar.r, "sidebar must be recessed darker than main canvas");
+        assert!((canvas.r - canvas.b).abs() < 0.005, "dark canvas must be pure neutral charcoal");
+        assert!(ink.r <= 0.91, "dark ink must be soft off-white to prevent halation glare");
     }
 }

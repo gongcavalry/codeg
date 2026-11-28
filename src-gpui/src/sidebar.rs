@@ -454,10 +454,18 @@ pub fn render_sidebar(
         .border_r_1()
         .border_color(palette.border_subtle)
         .px_2p5()
-        .py_2p5()
+        .pb_2p5()
         .flex()
         .flex_col()
         .gap_2()
+        // Top strip for integrated macOS traffic lights + window dragging
+        .child(
+            div()
+                .w_full()
+                .h(px(26.))
+                .flex_shrink_0()
+                .window_control_area(gpui_kit::WindowControlArea::Drag),
+        )
         // Row 1: Restrained neutral "新建对话" + open folder + sync history
         .child(
             div()
