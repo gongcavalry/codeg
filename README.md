@@ -1,16 +1,16 @@
-> ### 关于 `bc-rust-native` 分支（基于上游 Codeg 底座的纯 Rust GPUI 轻量原生探索） / About the `bc-rust-native` Branch
+> ### 关于 `bc-rust-native` 分支（基于上游 Codeg 底座的纯 Rust GPUI 轻量原生客户端） / About the `bc-rust-native` Branch
 >
-> **致谢与初衷 · Attribution & Intent**
+> **致谢与分享 · Attribution & Community**
 >
-> 这不是为了替代上游，而是基于上游 **[spacering-net/codeg](https://github.com/spacering-net/codeg)**（Apache-2.0）底座做的一次轻量原生前端探索与个人学习分享。上游设计非常扎实，我日常重度依赖它工作，此前也陆续向主仓提交并合入过几项小修补（如 `#771`、`#772`、`#1103`、`#1104`）。代码底座的功劳全部归于上游作者；如果上游或社区觉得这个分支里有值得借鉴的地方（例如 GPUI 虚拟滚动、Cursor 模型扫描优化、Antigravity 接入），随时欢迎交流，我也很乐意继续拆分独立 PR 回馈主仓。
+> 本分支基于优秀的开源多智能体工作台 **[spacering-net/codeg](https://github.com/spacering-net/codeg)**（Apache-2.0）构建，完整复用上游扎实稳健的 Rust 核心底座，在此向原项目作者与社区致以诚挚感谢（此前也曾向主仓提交并合入过 `#771`、`#772`、`#1103`、`#1104` 等小改进）。如果大家在使用中有更多需求或想法，欢迎随时提 Issue 或交流——力所能及的我会尽量实现；上游如有需要里面的独立模块（如 Antigravity 接入、Cursor 优化等），也很乐意继续拆出 PR 回馈主仓。
 >
-> *This experimental branch builds gratefully on top of upstream [spacering-net/codeg](https://github.com/spacering-net/codeg) (Apache-2.0). The goal is never to replace upstream—all architectural credit belongs to the upstream maintainers—but to thank them and share an experiment with anyone who also runs into long-session WebView lag. (Previously contributed small upstream fixes such as `#771`, `#772`, `#1103`, `#1104`.) Whenever upstream wants standalone pieces from here, we are happy to split and contribute them back.*
+> *Built gratefully on top of upstream [spacering-net/codeg](https://github.com/spacering-net/codeg) (Apache-2.0) and its rock-solid Rust core (`#771`, `#772`, `#1103`, `#1104`). Big thanks to the Codeg maintainers for the foundation! If you have feature requests or ideas, feel free to share them—I'll gladly build what I can, and split out standalone PRs for upstream whenever helpful.*
 >
-> **为什么要做这个分支 · Why We Built This**
+> **为什么写这个版本 · Why This Branch Exists**
 >
-> 我并不是专业程序员。平时我习惯保持“始终展开思考过程和工具调用”来阅读完整推理链，但原版基于 Tauri + WebView + React 的界面在长会话连续跑一段时间后，成百上千个高亮代码、思考块与工具卡片同时挂在网页 DOM 中，流式输出会频繁触发重排、掉帧和内存膨胀；加上早期 Cursor 会话回补在部分场景会遍历大量磁盘 SQLite blob，久用之后会越来越卡。因此我保留了上游原本就很稳健的 Rust 核心层（`src-tauri` `codeg_lib`：数据库、ACP 协议栈、解析器、CLI/MCP），尝试把前端直接换成 Zed 编辑器同款的纯 Rust **GPUI（`src-gpui/`）**。
+> 我不是专业程序员，只是平时重度依赖 Codeg 进行日常开发。由于习惯始终展开思考过程与工具调用卡片，连续使用一段时间后，WebView + React 前端在长对话流式输出时容易出现明显卡顿与内存上涨，用起来很难受，于是尝试在保留上游 Rust 后端（`src-tauri` `codeg_lib`：数据库、ACP 协议栈、解析器、CLI/MCP）的前提下，用 Zed 同款的纯 Rust **GPUI（`src-gpui/`）** 重新写了一套轻量化界面并分享出来，希望能帮到同样在意流畅度与低内存占用的朋友。
 >
-> *During heavy daily usage—especially with thinking blocks and tool cards kept expanded—the WebView + React DOM grows large and streaming triggers frequent reflows, leading to lag and multi-GB memory growth over time (alongside legacy SQLite blob scans on large Cursor histories). Rather than leaving Codeg, we kept upstream's solid Rust backend (`codeg_lib`: DB, ACP, parsers, CLI/MCP) and built a lightweight pure-Rust **GPUI (`src-gpui/`)** UI.*
+> *During heavy daily usage—especially with thinking blocks and tool calls kept expanded—the WebView + React UI gets sluggish over long sessions and extended uptime. Rather than giving up on Codeg, we kept upstream's solid Rust backend (`codeg_lib`: DB, ACP, parsers, CLI/MCP) and rewrote a lightweight pure-Rust **GPUI (`src-gpui/`)** frontend to share with anyone who wants a snappy, low-memory experience.*
 >
 > **核心改动与定位边界 · What Changed & Scope**
 >
