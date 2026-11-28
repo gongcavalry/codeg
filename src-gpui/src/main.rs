@@ -41,26 +41,31 @@ fn main() {
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|&v| v > 0.0);
 
+    let prefs = theme::UiPreferences::load(&data_dir);
+
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
-        theme::apply_warm_paper_theme(cx, theme::DEFAULT_BASE_FONT_PX);
+        theme::apply_theme(cx, prefs.mode, prefs.font_offset_px);
         workspace::register_keybindings(cx);
 
-        let bounds = Bounds::centered(None, size(px(1440.), px(920.)), cx);
+        let bounds = Bounds::centered(None, size(px(1380.), px(880.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(Size {
-                width: px(980.),
-                height: px(640.),
+                width: px(920.),
+                height: px(600.),
             }),
             ..Default::default()
         };
 
         gpui_kit::open_window(options, cx, |window, cx| {
-            window.set_window_title("CodeG1");
+            window.set_window_title("Codeg");
             let data_dir = data_dir.clone();
-            cx.new(|cx| workspace::CodegWorkspace::new(window, cx, data_dir, auto_smoke_exit_secs))
+            let prefs = prefs.clone();
+            cx.new(|cx| {
+                workspace::CodegWorkspace::new(window, cx, data_dir, prefs, auto_smoke_exit_secs)
+            })
         })
         .expect("failed to open CodeG1 GPUI window");
 

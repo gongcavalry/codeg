@@ -1,10 +1,9 @@
-//! Left sidebar implementing all `bc` branch customizations in crisp GPUI:
-//! - `[最近对话 | 按目录]` segmented switch
-//! - Live search bar + Starred (`★`) filter + Show-hidden toggle
-//! - Pinned section (`置顶`), Recent feed, and Collapsible Folders (`按目录`)
-//! - DSH-style 2-letter model badge + 2-character Chinese folder badge
-//! - Single-click to open conversation, double-click title to rename inline
-//! - Right-click context menu (`Popover` w/ `MouseButton::Right`) for pin/star/hide/complete/delete
+//! Clean, minimalist GPUI sidebar modeled after native Codeg and Antigravity:
+//! - Crisp selection hierarchy (active pill + 3px vertical accent bar + semibold title)
+//! - Clean icon + title + whisper-quiet relative timestamp (no noisy badge clutter)
+//! - Collapsible folder tree (`按目录`) with subtle indent guide line and recent feed (`最近`)
+//! - Star toggle only visible when starred or via right-click context menu
+//! - Double-click inline rename + right-click context menu
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,9 +19,12 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::{
     Anchor, App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, RenderOnce, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rgba,
 };
+
+use crate::badges::{agent_icon, compact_relative_time};
+use crate::theme::{UiPalette, UiTypography};
 
 #[derive(IntoElement)]
 struct SelectableRow {
@@ -53,9 +55,6 @@ impl RenderOnce for SelectableRow {
     }
 }
 
-use crate::badges::{agent_display_name, folder_badge_chars, folder_badge_colors, model_badge};
-use crate::theme::{WarmPalette, warm_aux_px};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarMode {
     Recent,
@@ -65,6 +64,7 @@ pub enum SidebarMode {
 #[derive(Debug, Clone)]
 pub enum SidebarAction {
     OpenConversation(i32),
+    NewChat,
     CreateConversation {
         folder_id: i32,
         agent_type: AgentType,
@@ -116,6 +116,14 @@ impl Default for SidebarModel {
     }
 }
 
+fn folder_display_label(f: &FolderDetail) -> &str {
+    f.alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(f.name.as_str())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     model: &SidebarModel,
@@ -126,10 +134,10 @@ pub fn render_sidebar(
     conversations: &[DbConversationSummary],
     active_conversation_id: Option<i32>,
     default_agent: AgentType,
-    base_font_px: f32,
+    palette: &UiPalette,
+    typo: &UiTypography,
     on_action: impl Fn(SidebarAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let aux_px = warm_aux_px(base_font_px);
     let folder_map: HashMap<i32, &FolderDetail> = folders.iter().map(|f| (f.id, f)).collect();
     let query = search_query.trim().to_ascii_lowercase();
 
@@ -163,12 +171,13 @@ pub fn render_sidebar(
         true
     };
 
+    let act_new_chat = on_action.clone();
+    let act_open_dir = on_action.clone();
+    let act_import = on_action.clone();
     let act_recent = on_action.clone();
     let act_folders = on_action.clone();
     let act_star = on_action.clone();
     let act_hidden = on_action.clone();
-    let act_open_dir = on_action.clone();
-    let act_import = on_action.clone();
 
     let mut scroll_children: Vec<gpui_kit::AnyElement> = Vec::new();
 
@@ -191,13 +200,13 @@ pub fn render_sidebar(
                     div()
                         .px_2()
                         .pt_1()
-                        .pb_1()
+                        .pb_0p5()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .text_size(px(aux_px))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(WarmPalette::primary())
+                        .gap_1()
+                        .text_size(px(typo.meta_px))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.ink_muted)
                         .child(Icon::new(IconName::Pin).xsmall())
                         .child("置顶")
                         .into_any_element(),
@@ -207,10 +216,12 @@ pub fn render_sidebar(
                         render_conversation_row(
                             conv,
                             folder_map.get(&conv.folder_id).copied(),
+                            false,
                             active_conversation_id == Some(conv.id),
                             model.renaming_conv_id == Some(conv.id),
                             rename_input,
-                            base_font_px,
+                            palette,
+                            typo,
                             on_action.clone(),
                         )
                         .into_any_element(),
@@ -220,12 +231,12 @@ pub fn render_sidebar(
                     scroll_children.push(
                         div()
                             .px_2()
-                            .pt_3()
-                            .pb_1()
-                            .text_size(px(aux_px))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(WarmPalette::ink_muted())
-                            .child("最近对话")
+                            .pt_2p5()
+                            .pb_0p5()
+                            .text_size(px(typo.meta_px))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.ink_muted)
+                            .child("最近")
                             .into_any_element(),
                     );
                 }
@@ -234,10 +245,11 @@ pub fn render_sidebar(
             if recent.is_empty() && pinned.is_empty() {
                 scroll_children.push(
                     div()
-                        .p_4()
-                        .text_size(px(aux_px))
-                        .text_color(WarmPalette::ink_muted())
-                        .child("暂无匹配对话。可点击上方“导入历史”同步 Antigravity / Cursor / Claude 会话。")
+                        .px_3()
+                        .py_6()
+                        .text_size(px(typo.aux_px))
+                        .text_color(palette.ink_muted)
+                        .child("暂无会话，点击上方“新建对话”或同步本地历史。")
                         .into_any_element(),
                 );
             } else {
@@ -246,10 +258,12 @@ pub fn render_sidebar(
                         render_conversation_row(
                             conv,
                             folder_map.get(&conv.folder_id).copied(),
+                            false,
                             active_conversation_id == Some(conv.id),
                             model.renaming_conv_id == Some(conv.id),
                             rename_input,
-                            base_font_px,
+                            palette,
+                            typo,
                             on_action.clone(),
                         )
                         .into_any_element(),
@@ -281,6 +295,18 @@ pub fn render_sidebar(
                 b_latest.cmp(&a_latest)
             });
 
+            if ordered_folders.is_empty() {
+                scroll_children.push(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .text_size(px(typo.aux_px))
+                        .text_color(palette.ink_muted)
+                        .child("尚未打开任何项目目录，点击右上方文件夹图标添加。")
+                        .into_any_element(),
+                );
+            }
+
             for folder in ordered_folders {
                 let empty_vec = Vec::new();
                 let list = folder_convs.get(&folder.id).unwrap_or(&empty_vec);
@@ -298,27 +324,26 @@ pub fn render_sidebar(
                 }
 
                 let collapsed = model.collapsed_folders.contains(&folder.id);
-                let badge_text = folder_badge_chars(folder.alias.as_deref(), &folder.name);
-                let (b_bg, b_fg) = folder_badge_colors(&folder.color, &badge_text);
-                let display_label = match folder.alias.as_deref().map(str::trim) {
-                    Some(a) if !a.is_empty() => format!("{a} [{}]", folder.name),
-                    _ => folder.name.clone(),
-                };
+                let display_label = folder_display_label(folder).to_string();
+                let count_label = list.len().to_string();
                 let fid = folder.id;
                 let target_agent = folder.default_agent_type.unwrap_or(default_agent);
                 let act_toggle = on_action.clone();
                 let act_new = on_action.clone();
+                let hover_bg = palette.sidebar_hover;
 
                 scroll_children.push(
                     div()
                         .w_full()
-                        .pt_2()
-                        .pb_1()
-                        .px_1()
+                        .pt_1p5()
+                        .pb_0p5()
+                        .px_1p5()
+                        .rounded_md()
+                        .hover(move |s| s.bg(hover_bg))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             div()
                                 .id(("folder-hdr", fid as usize))
@@ -338,28 +363,29 @@ pub fn render_sidebar(
                                         IconName::ChevronDown
                                     })
                                     .xsmall()
-                                    .text_color(WarmPalette::ink_muted()),
+                                    .text_color(palette.ink_muted),
                                 )
                                 .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(b_bg)
-                                        .text_color(b_fg)
-                                        .text_size(px(aux_px))
-                                        .font_weight(gpui_kit::FontWeight::BOLD)
-                                        .child(badge_text),
+                                    Icon::new(IconName::Folder)
+                                        .xsmall()
+                                        .text_color(palette.ink_muted),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(aux_px))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(WarmPalette::ink())
+                                        .text_size(px(typo.sidebar_px))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.ink)
                                         .child(display_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(typo.meta_px))
+                                        .text_color(palette.ink_muted)
+                                        .child(count_label),
                                 ),
                         )
                         .child(
@@ -382,23 +408,39 @@ pub fn render_sidebar(
                         .into_any_element(),
                 );
 
-                if !collapsed {
+                if !collapsed && !list.is_empty() {
                     let mut sorted_list = list.clone();
                     sorted_list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                    let mut child_rows = Vec::with_capacity(sorted_list.len());
                     for conv in sorted_list {
-                        scroll_children.push(
+                        child_rows.push(
                             render_conversation_row(
                                 conv,
                                 None,
+                                true,
                                 active_conversation_id == Some(conv.id),
                                 model.renaming_conv_id == Some(conv.id),
                                 rename_input,
-                                base_font_px,
+                                palette,
+                                typo,
                                 on_action.clone(),
                             )
                             .into_any_element(),
                         );
                     }
+                    scroll_children.push(
+                        div()
+                            .w_full()
+                            .pl_3()
+                            .ml_2()
+                            .border_l_1()
+                            .border_color(palette.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(child_rows)
+                            .into_any_element(),
+                    );
                 }
             }
         }
@@ -406,127 +448,142 @@ pub fn render_sidebar(
 
     div()
         .size_full()
-        .bg(WarmPalette::sidebar())
+        .bg(palette.sidebar)
         .border_r_1()
-        .border_color(WarmPalette::border())
-        .p_3()
+        .border_color(palette.border_subtle)
+        .px_2p5()
+        .py_2p5()
         .flex()
         .flex_col()
-        .gap_2p5()
-        // Mode switch row
+        .gap_2()
+        // Row 1: New chat + open folder + sync history
         .child(
             div()
                 .w_full()
-                .p_1()
-                .rounded_lg()
-                .bg(WarmPalette::muted())
                 .flex()
                 .items_center()
                 .gap_1()
-                .child({
-                    let mut b = Button::new("mode-recent-btn")
-                        .flex_1()
-                        .label("最近对话");
-                    b = if model.mode == SidebarMode::Recent {
-                        b.primary()
-                    } else {
-                        b.ghost()
-                    };
-                    b.on_click(move |_, w, cx| {
-                        act_recent(SidebarAction::ToggleMode(SidebarMode::Recent), w, cx);
-                    })
-                })
-                .child({
-                    let mut b = Button::new("mode-folders-btn")
-                        .flex_1()
-                        .label("按目录");
-                    b = if model.mode == SidebarMode::Folders {
-                        b.primary()
-                    } else {
-                        b.ghost()
-                    };
-                    b.on_click(move |_, w, cx| {
-                        act_folders(SidebarAction::ToggleMode(SidebarMode::Folders), w, cx);
-                    })
-                }),
-        )
-        // Search + filter row
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_1p5()
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(search_input)
-                            .prefix(Icon::new(IconName::Search).small())
-                            .cleanable(true),
-                    ),
+                    Button::new("sidebar-new-chat")
+                        .primary()
+                        .small()
+                        .flex_1()
+                        .icon(IconName::SquarePen)
+                        .label("新建对话")
+                        .on_click(move |_, w, cx| {
+                            act_new_chat(SidebarAction::NewChat, w, cx);
+                        }),
                 )
-                .child({
-                    let mut b = Button::new("filter-star-btn")
-                        .icon(IconName::Star)
-                        .tooltip("仅看关注对话");
-                    if model.only_starred {
-                        b = b.primary();
-                    } else {
-                        b = b.outline();
-                    }
-                    b.on_click(move |_, w, cx| {
-                        act_star(SidebarAction::ToggleOnlyStarred, w, cx);
-                    })
-                })
-                .when(model.mode == SidebarMode::Recent, |this| {
-                    let mut b = Button::new("filter-hidden-btn")
-                        .icon(if model.show_hidden_in_recent {
-                            IconName::Eye
-                        } else {
-                            IconName::EyeOff
-                        })
-                        .tooltip("切换显示已隐藏条目");
-                    if model.show_hidden_in_recent {
-                        b = b.primary();
-                    } else {
-                        b = b.outline();
-                    }
-                    this.child(b.on_click(move |_, w, cx| {
-                        act_hidden(SidebarAction::ToggleShowHidden, w, cx);
-                    }))
-                }),
-        )
-        // Open folder & import history row
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_2()
                 .child(
                     Button::new("open-folder-btn")
-                        .flex_1()
-                        .outline()
+                        .ghost()
                         .small()
                         .icon(IconName::FolderPlus)
-                        .label("打开目录")
+                        .tooltip("打开项目目录")
                         .on_click(move |_, w, cx| {
                             act_open_dir(SidebarAction::PickAndOpenFolder, w, cx);
                         }),
                 )
                 .child(
                     Button::new("import-history-btn")
-                        .flex_1()
-                        .outline()
+                        .ghost()
                         .small()
                         .icon(IconName::RefreshCw)
-                        .label("导入历史")
-                        .tooltip("扫描导入 Antigravity / Claude / Codex / Cursor 会话")
+                        .tooltip("同步 Antigravity / Claude / Codex / Cursor 本地历史")
                         .on_click(move |_, w, cx| {
                             act_import(SidebarAction::ImportLocalHistory, w, cx);
                         }),
                 ),
         )
-        // Scrollable list
+        // Row 2: Search input
+        .child(
+            div().w_full().child(
+                Input::new(search_input)
+                    .small()
+                    .prefix(Icon::new(IconName::Search).xsmall())
+                    .cleanable(true),
+            ),
+        )
+        // Row 3: View switch + Star & Hidden filters
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .rounded_lg()
+                        .bg(palette.muted)
+                        .p(px(2.))
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .child({
+                            let mut b = Button::new("mode-recent-btn")
+                                .flex_1()
+                                .compact()
+                                .label("最近");
+                            b = if model.mode == SidebarMode::Recent {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(move |_, w, cx| {
+                                act_recent(SidebarAction::ToggleMode(SidebarMode::Recent), w, cx);
+                            })
+                        })
+                        .child({
+                            let mut b = Button::new("mode-folders-btn")
+                                .flex_1()
+                                .compact()
+                                .label("按目录");
+                            b = if model.mode == SidebarMode::Folders {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b.on_click(move |_, w, cx| {
+                                act_folders(SidebarAction::ToggleMode(SidebarMode::Folders), w, cx);
+                            })
+                        }),
+                )
+                .child({
+                    let mut b = Button::new("filter-star-btn")
+                        .compact()
+                        .icon(IconName::Star)
+                        .tooltip("仅看星标对话");
+                    b = if model.only_starred {
+                        b.primary()
+                    } else {
+                        b.ghost()
+                    };
+                    b.on_click(move |_, w, cx| {
+                        act_star(SidebarAction::ToggleOnlyStarred, w, cx);
+                    })
+                })
+                .when(model.mode == SidebarMode::Recent, |this| {
+                    let mut b = Button::new("filter-hidden-btn")
+                        .compact()
+                        .icon(if model.show_hidden_in_recent {
+                            IconName::Eye
+                        } else {
+                            IconName::EyeOff
+                        })
+                        .tooltip("显示/隐藏已隐藏会话");
+                    b = if model.show_hidden_in_recent {
+                        b.primary()
+                    } else {
+                        b.ghost()
+                    };
+                    this.child(b.on_click(move |_, w, cx| {
+                        act_hidden(SidebarAction::ToggleShowHidden, w, cx);
+                    }))
+                }),
+        )
+        // Scrollable conversation list
         .child(
             div()
                 .flex_1()
@@ -535,21 +592,23 @@ pub fn render_sidebar(
                 .overflow_y_scrollbar()
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap(px(2.))
                 .children(scroll_children),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_conversation_row(
     conv: &DbConversationSummary,
     folder: Option<&FolderDetail>,
+    in_folder_tree: bool,
     is_active: bool,
     is_renaming: bool,
     rename_input: &Entity<InputState>,
-    base_font_px: f32,
+    palette: &UiPalette,
+    typo: &UiTypography,
     on_action: impl Fn(SidebarAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let aux_px = warm_aux_px(base_font_px);
     let cid = conv.id;
     let raw_title = conv
         .title
@@ -563,15 +622,16 @@ fn render_conversation_row(
         let on_save = on_action.clone();
         return div()
             .w_full()
-            .rounded_xl()
-            .bg(WarmPalette::card())
+            .rounded_lg()
+            .bg(palette.card)
             .border_1()
-            .border_color(WarmPalette::primary())
-            .p_2()
+            .border_color(palette.primary)
+            .px_2()
+            .py_1()
             .flex()
             .items_center()
-            .gap_1p5()
-            .child(div().flex_1().min_w_0().child(Input::new(rename_input)))
+            .gap_1()
+            .child(div().flex_1().min_w_0().child(Input::new(rename_input).small()))
             .child(
                 Button::new(("rename-ok", cid as usize))
                     .primary()
@@ -584,38 +644,32 @@ fn render_conversation_row(
             .into_any_element();
     }
 
-    let (m_code, m_bg, m_fg) = model_badge(conv.model.as_deref(), conv.agent_type);
-    let folder_pill = folder.map(|f| {
-        let txt = folder_badge_chars(f.alias.as_deref(), &f.name);
-        let (bg, fg) = folder_badge_colors(&f.color, &txt);
-        (txt, bg, fg)
-    });
-
-    let status_dot_color = match conv.status.as_str() {
-        "in_progress" => Some(WarmPalette::in_progress()),
-        "pending_review" => Some(WarmPalette::pending_review()),
-        _ => None,
-    };
-
     let is_starred = conv.starred_at.is_some();
     let is_pinned = conv.pinned_at.is_some();
     let is_hidden = conv.hidden_at.is_some();
     let is_pending_review = conv.status == "pending_review";
-    let updated_hm = conv
-        .updated_at
-        .with_timezone(&chrono::Local)
-        .format("%m/%d")
-        .to_string();
+    let is_in_progress = conv.status == "in_progress";
+    let time_str = compact_relative_time(conv.updated_at);
+    let folder_hint = if !in_folder_tree {
+        folder.map(|f| folder_display_label(f).to_string())
+    } else {
+        None
+    };
 
     let row_bg = if is_active {
-        WarmPalette::card()
+        palette.sidebar_active
     } else {
-        WarmPalette::sidebar()
+        rgba(0x00000000).into()
+    };
+    let row_border = if is_active {
+        palette.sidebar_active_border
+    } else {
+        rgba(0x00000000).into()
     };
     let row_hover = if is_active {
-        WarmPalette::card()
+        palette.sidebar_active
     } else {
-        WarmPalette::sidebar_hover()
+        palette.sidebar_hover
     };
 
     let act_click = on_action.clone();
@@ -623,27 +677,21 @@ fn render_conversation_row(
     let act_menu = on_action.clone();
     let title_for_rename = raw_title.clone();
     let title_for_menu = raw_title.clone();
-    let model_hover: SharedString = format!(
-        "{} · {}",
-        agent_display_name(conv.agent_type),
-        conv.model.as_deref().unwrap_or("默认模型")
-    )
-    .into();
+    let border_divider = palette.border_subtle;
+    let active_bar_color = palette.sidebar_active_bar;
+    let py_val = if typo.body_px >= 17.0 { px(8.) } else { px(6.) };
 
     let row_card = div()
         .id(("conv-row", cid as usize))
         .w_full()
-        .rounded_xl()
+        .rounded_lg()
         .bg(row_bg)
-        .when(is_active, |this| {
-            this.border_1()
-                .border_color(WarmPalette::border())
-                .border_l_3()
-                .border_color(WarmPalette::primary())
-        })
+        .border_1()
+        .border_color(row_border)
         .hover(move |s| s.bg(row_hover))
-        .px_2p5()
-        .py_2()
+        .pl_1()
+        .pr_2()
+        .py(py_val)
         .cursor_pointer()
         .on_click(move |ev, w, cx| {
             if ev.click_count() >= 2 {
@@ -662,89 +710,112 @@ fn render_conversation_row(
         .flex()
         .items_center()
         .gap_1p5()
-        // Folder badge (in Recent mode)
-        .when_some(folder_pill, |this, (txt, bg, fg)| {
-            this.child(
-                div()
-                    .flex_shrink_0()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(bg)
-                    .text_color(fg)
-                    .text_size(px(aux_px - 1.0))
-                    .font_weight(gpui_kit::FontWeight::BOLD)
-                    .child(txt),
-            )
-        })
-        // 2-letter model badge
+        // Crisp 3px left selection indicator bar
         .child(
             div()
                 .flex_shrink_0()
-                .px_1p5()
-                .py_0p5()
-                .rounded_md()
-                .bg(m_bg)
-                .text_color(m_fg)
-                .text_size(px(aux_px - 1.0))
-                .font_weight(gpui_kit::FontWeight::BOLD)
-                .child(m_code),
+                .w(px(3.))
+                .h(px(16.))
+                .rounded_full()
+                .when(is_active, |this| this.bg(active_bar_color)),
         )
+        // Leading agent glyph or active/pending dot
+        .child(if is_in_progress {
+            div()
+                .flex_shrink_0()
+                .size(px(8.))
+                .mx(px(3.))
+                .rounded_full()
+                .bg(palette.in_progress)
+                .into_any_element()
+        } else if is_pending_review {
+            div()
+                .flex_shrink_0()
+                .size(px(8.))
+                .mx(px(3.))
+                .rounded_full()
+                .bg(palette.pending_review)
+                .into_any_element()
+        } else {
+            Icon::new(agent_icon(conv.agent_type))
+                .xsmall()
+                .text_color(if is_active {
+                    palette.primary
+                } else {
+                    palette.ink_muted
+                })
+                .into_any_element()
+        })
         // Conversation title
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px((base_font_px - 1.5).max(15.5)))
+                .text_size(px(typo.sidebar_px))
                 .font_weight(if is_active {
                     gpui_kit::FontWeight::SEMIBOLD
                 } else {
                     gpui_kit::FontWeight::NORMAL
                 })
-                .text_color(WarmPalette::ink())
+                .text_color(if is_active {
+                    palette.ink
+                } else {
+                    palette.ink_secondary
+                })
                 .child(raw_title),
         )
-        // Pending review / running status dot right before time
-        .when_some(status_dot_color, |this, col| {
-            this.child(div().flex_shrink_0().size(px(8.)).rounded_full().bg(col))
+        // Star mark shown only when starred
+        .when(is_starred, |this| {
+            let act_star = act_star.clone();
+            let star_col = palette.star_amber;
+            this.child(
+                div()
+                    .id(("conv-star", cid as usize))
+                    .flex_shrink_0()
+                    .p_0p5()
+                    .rounded_md()
+                    .text_color(star_col)
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        act_star(
+                            SidebarAction::ToggleStar {
+                                conversation_id: cid,
+                                starred: false,
+                            },
+                            w,
+                            cx,
+                        );
+                    })
+                    .child(Icon::new(IconName::Star).xsmall()),
+            )
         })
-        // Star mark right after title (never reorders)
+        // Optional subtle folder hint in Recent view
+        .when_some(folder_hint, |this, fname| {
+            let muted = palette.ink_muted;
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(56.))
+                    .truncate()
+                    .text_size(px(typo.meta_px))
+                    .text_color(muted)
+                    .child(fname),
+            )
+        })
+        // Whisper-quiet relative timestamp
         .child(
             div()
-                .id(("conv-star", cid as usize))
                 .flex_shrink_0()
-                .p_1()
-                .rounded_md()
-                .text_color(if is_starred {
-                    WarmPalette::star_amber()
+                .text_size(px(typo.meta_px))
+                .text_color(if is_active {
+                    palette.ink_secondary
                 } else {
-                    WarmPalette::ink_muted()
+                    palette.ink_muted
                 })
-                .on_click(move |_, w, cx| {
-                    cx.stop_propagation();
-                    act_star(
-                        SidebarAction::ToggleStar {
-                            conversation_id: cid,
-                            starred: !is_starred,
-                        },
-                        w,
-                        cx,
-                    );
-                })
-                .child(Icon::new(IconName::Star).xsmall()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px((aux_px - 1.5).max(15.0)))
-                .text_color(WarmPalette::ink_muted())
-                .child(updated_hm),
+                .child(time_str),
         );
 
-    let _ = model_hover;
-
-    // Right-click context menu via Popover(MouseButton::Right)
     Popover::new(ElementId::Name(format!("conv-ctx-{cid}").into()))
         .mouse_button(MouseButton::Right)
         .anchor(Anchor::TopLeft)
@@ -761,13 +832,14 @@ fn render_conversation_row(
             let t_ren = title_for_menu.clone();
 
             div()
-                .min_w(px(190.))
+                .min_w(px(176.))
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     Button::new(("ctx-open", cid as usize))
                         .ghost()
+                        .small()
                         .label("打开对话")
                         .on_click({
                             let p = pop_entity.clone();
@@ -780,6 +852,7 @@ fn render_conversation_row(
                 .child(
                     Button::new(("ctx-rename", cid as usize))
                         .ghost()
+                        .small()
                         .label("重命名")
                         .on_click({
                             let p = pop_entity.clone();
@@ -799,6 +872,7 @@ fn render_conversation_row(
                 .child(
                     Button::new(("ctx-pin", cid as usize))
                         .ghost()
+                        .small()
                         .icon(if is_pinned {
                             IconName::PinOff
                         } else {
@@ -823,8 +897,9 @@ fn render_conversation_row(
                 .child(
                     Button::new(("ctx-star", cid as usize))
                         .ghost()
+                        .small()
                         .icon(IconName::Star)
-                        .label(if is_starred { "取消关注" } else { "关注" })
+                        .label(if is_starred { "取消星标" } else { "加星标" })
                         .on_click({
                             let p = pop_entity.clone();
                             move |_, w, cx| {
@@ -843,15 +918,16 @@ fn render_conversation_row(
                 .child(
                     Button::new(("ctx-hide", cid as usize))
                         .ghost()
+                        .small()
                         .icon(if is_hidden {
                             IconName::Eye
                         } else {
                             IconName::EyeOff
                         })
                         .label(if is_hidden {
-                            "在最近恢复显示"
+                            "在最近列表恢复显示"
                         } else {
-                            "在最近不显示"
+                            "从最近列表隐藏"
                         })
                         .on_click({
                             let p = pop_entity.clone();
@@ -873,6 +949,7 @@ fn render_conversation_row(
                     this.child(
                         Button::new(("ctx-done", cid as usize))
                             .ghost()
+                            .small()
                             .icon(IconName::CircleCheck)
                             .label("标为已完成")
                             .on_click(move |_, w, cx| {
@@ -881,10 +958,11 @@ fn render_conversation_row(
                             }),
                     )
                 })
-                .child(div().h(px(1.)).bg(WarmPalette::border()).my_0p5())
+                .child(div().h(px(1.)).bg(border_divider).my_0p5())
                 .child(
                     Button::new(("ctx-del", cid as usize))
                         .danger()
+                        .small()
                         .icon(IconName::X)
                         .label("删除对话")
                         .on_click(move |_, w, cx| {

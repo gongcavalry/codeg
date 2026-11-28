@@ -51,9 +51,9 @@ pub enum UiCommand {
         agent_type: AgentType,
         title: Option<String>,
     },
-    OpenFolderWithAlias {
+    OpenFolder {
         path: String,
-        alias: String,
+        alias: Option<String>,
         default_agent: Option<AgentType>,
     },
     SendPrompt {
@@ -682,7 +682,7 @@ async fn handle_command(
                 agent_type,
             });
         }
-        UiCommand::OpenFolderWithAlias {
+        UiCommand::OpenFolder {
             path,
             alias,
             default_agent,
@@ -690,9 +690,15 @@ async fn handle_command(
             let folder = open_folder_core(&state.db, path)
                 .await
                 .map_err(|e| format!("{e:?}"))?;
-            let folder = update_folder_alias_core(&state.db, folder.id, Some(alias))
-                .await
-                .map_err(|e| format!("{e:?}"))?;
+            let folder = if let Some(clean_alias) =
+                alias.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                update_folder_alias_core(&state.db, folder.id, Some(clean_alias.to_string()))
+                    .await
+                    .map_err(|e| format!("{e:?}"))?
+            } else {
+                folder
+            };
             let folder = if let Some(at) = default_agent {
                 update_folder_default_agent_core(&state.emitter, &state.db, folder.id, Some(at))
                     .await

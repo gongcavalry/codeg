@@ -1,6 +1,6 @@
-//! Main GPUI workspace coordinating sidebar, top header bar (no tab strip),
-//! virtualized message feed, inline permission/question cards, IME-safe composer,
-//! and live Tokio `UiUpdate` events.
+//! Main GPUI workspace coordinating sidebar, compact single-row header,
+//! mode switcher (`浅色` | `深色` | `护眼大字`), virtualized message feed,
+//! inline permission/question cards, IME-safe composer, and Tokio `UiUpdate` events.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{Sizable as _, WindowExt as _};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
@@ -30,19 +30,15 @@ use crate::backend_bridge::{
     BackendBridge, PendingPermissionCard, PendingQuestionCard, UiCommand, UiUpdate,
     extract_model_option,
 };
-use crate::badges::{
-    agent_display_name, contains_at_least_two_hanzi, folder_badge_chars, folder_badge_colors,
-    format_plain_duration, format_plain_tokens, model_badge,
-};
+use crate::badges::{format_plain_duration, format_plain_tokens};
 use crate::composer::render_composer;
 use crate::feed::{
     FeedRow, LiveTurnBuffer, build_feed_rows, render_feed_row, render_message_region,
     render_permission_banner, render_question_banner,
 };
-use crate::sidebar::{SidebarAction, SidebarModel, render_sidebar};
+use crate::sidebar::{SidebarAction, SidebarMode, SidebarModel, render_sidebar};
 use crate::theme::{
-    DEFAULT_BASE_FONT_PX, MAX_BASE_FONT_PX, MIN_BASE_FONT_PX, WarmPalette, apply_warm_paper_theme,
-    warm_aux_px,
+    AppearanceMode, UiPalette, UiPreferences, UiTypography, apply_theme,
 };
 
 actions!(codeg_ws, [ZoomIn, ZoomOut, ZoomReset, QuitApp]);
@@ -59,8 +55,9 @@ pub fn register_keybindings(cx: &mut App) {
 }
 
 pub struct CodegWorkspace {
+    data_dir: PathBuf,
+    prefs: UiPreferences,
     bridge: BackendBridge,
-    base_font_px: f32,
 
     folders: Vec<FolderDetail>,
     conversations: Vec<DbConversationSummary>,
@@ -86,7 +83,6 @@ pub struct CodegWorkspace {
     rename_input: Entity<InputState>,
     header_renaming: bool,
     header_rename_input: Entity<InputState>,
-    folder_alias_input: Entity<InputState>,
 
     scroller_state: Entity<MessageScrollerState>,
     feed_rows: Vec<FeedRow>,
@@ -106,21 +102,20 @@ impl CodegWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         data_dir: PathBuf,
+        prefs: UiPreferences,
         auto_smoke_exit_secs: Option<f64>,
     ) -> Self {
         let (bridge, mut update_rx) =
-            BackendBridge::start(data_dir).expect("failed to boot Codeg Tokio backend");
+            BackendBridge::start(data_dir.clone()).expect("failed to boot Codeg Tokio backend");
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索对话或目录…"));
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新标题…"));
         let header_rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入新标题…"));
-        let folder_alias_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("请输入至少 2 个中文汉字…"));
 
         let composer_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("向 Antigravity (AGY) 或其他 Agent 发送消息…")
-                .auto_grow(3, 7)
+                .placeholder("输入消息，Enter 发送，Shift+Enter 换行…")
+                .auto_grow(2, 6)
         });
 
         let scroller_state = cx.new(|cx| MessageScrollerState::new(0, cx));
@@ -183,9 +178,15 @@ impl CodegWorkspace {
             .detach();
         }
 
+        let mut sidebar = SidebarModel::default();
+        if prefs.sidebar_folders_mode {
+            sidebar.mode = SidebarMode::Folders;
+        }
+
         Self {
+            data_dir,
+            prefs,
             bridge,
-            base_font_px: DEFAULT_BASE_FONT_PX,
             folders: Vec::new(),
             conversations: Vec::new(),
             agents: Vec::new(),
@@ -201,13 +202,12 @@ impl CodegWorkspace {
             live_turn: LiveTurnBuffer::default(),
             pending_permission: None,
             pending_question: None,
-            sidebar: SidebarModel::default(),
+            sidebar,
             search_input,
             search_query: String::new(),
             rename_input,
             header_renaming: false,
             header_rename_input,
-            folder_alias_input,
             scroller_state,
             feed_rows: Vec::new(),
             user_row_indices: Vec::new(),
@@ -215,11 +215,7 @@ impl CodegWorkspace {
             expanded_outputs: HashSet::new(),
             expanded_inputs: HashSet::new(),
             composer_textarea,
-            banner: Some((
-                "正在载入本地工作区与对话历史…".into(),
-                false,
-                Instant::now(),
-            )),
+            banner: None,
             _subscriptions: subscriptions,
         }
     }
@@ -229,14 +225,26 @@ impl CodegWorkspace {
         cx.notify();
     }
 
+    fn set_appearance_mode(&mut self, mode: AppearanceMode, cx: &mut Context<Self>) {
+        if self.prefs.mode == mode && self.prefs.font_offset_px == 0.0 {
+            return;
+        }
+        self.prefs.mode = mode;
+        self.prefs.font_offset_px = 0.0;
+        self.prefs.save(&self.data_dir);
+        apply_theme(cx, self.prefs.mode, self.prefs.font_offset_px);
+        self.scroller_state.update(cx, |s, cx| s.remeasure(cx));
+        cx.notify();
+    }
+
     fn adjust_font(&mut self, delta: f32, reset: bool, cx: &mut Context<Self>) {
         if reset {
-            self.base_font_px = DEFAULT_BASE_FONT_PX;
+            self.prefs.font_offset_px = 0.0;
         } else {
-            self.base_font_px =
-                (self.base_font_px + delta).clamp(MIN_BASE_FONT_PX, MAX_BASE_FONT_PX);
+            self.prefs.font_offset_px = (self.prefs.font_offset_px + delta).clamp(-4.0, 10.0);
         }
-        apply_warm_paper_theme(cx, self.base_font_px);
+        self.prefs.save(&self.data_dir);
+        apply_theme(cx, self.prefs.mode, self.prefs.font_offset_px);
         self.scroller_state.update(cx, |s, cx| s.remeasure(cx));
         cx.notify();
     }
@@ -246,6 +254,15 @@ impl CodegWorkspace {
             .active_folder_id
             .or_else(|| self.active_detail.as_ref().map(|d| d.summary.folder_id))?;
         self.folders.iter().find(|f| f.id == fid)
+    }
+
+    fn default_folder_id(&self) -> Option<i32> {
+        self.active_folder_id.or_else(|| {
+            self.folders
+                .iter()
+                .find(|f| f.kind != FolderKind::Chat)
+                .map(|f| f.id)
+        })
     }
 
     fn rebuild_feed(&mut self, scroll_to_end: bool, cx: &mut Context<Self>) {
@@ -279,7 +296,6 @@ impl CodegWorkspace {
             } else if new_len == old_len && new_len > 0 {
                 scroller.remeasure_items(new_len - 1..new_len, cx);
             } else {
-                // Append delta cleanly without resetting entire list state
                 let _ = scroller.append(new_len - old_len, cx);
                 if old_len > 0 {
                     scroller.remeasure_items(old_len - 1..new_len, cx);
@@ -372,21 +388,8 @@ impl CodegWorkspace {
                 self.folders = folders;
                 self.conversations = conversations;
                 self.agents = agents;
-                self.set_banner(
-                    SharedString::from(format!(
-                        "就绪：{} 个工作区 · {} 条历史对话（GPUI Metal + CoreText 原生引擎）",
-                        self.folders.len(),
-                        self.conversations.len()
-                    )),
-                    false,
-                    cx,
-                );
                 if self.active_conversation_id.is_none() {
-                    if let Some(f) = self
-                        .folders
-                        .iter()
-                        .find(|f| f.kind != FolderKind::Chat)
-                    {
+                    if let Some(f) = self.folders.iter().find(|f| f.kind != FolderKind::Chat) {
                         self.active_folder_id = Some(f.id);
                     }
                     if let Some(first_conv) = self.conversations.first() {
@@ -397,6 +400,7 @@ impl CodegWorkspace {
                         });
                     }
                 }
+                cx.notify();
             }
             UiUpdate::SidebarRefreshed {
                 folders,
@@ -460,12 +464,13 @@ impl CodegWorkspace {
                 imported_count,
             } => {
                 self.active_folder_id = Some(folder.id);
+                let label = folder
+                    .alias
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&folder.name);
                 self.set_banner(
-                    SharedString::from(format!(
-                        "已打开目录「{}」并导入 {} 条历史对话",
-                        folder.alias.as_deref().unwrap_or(&folder.name),
-                        imported_count
-                    )),
+                    SharedString::from(format!("已打开目录「{label}」，导入 {imported_count} 条会话")),
                     false,
                     cx,
                 );
@@ -668,7 +673,7 @@ impl CodegWorkspace {
             } => {
                 self.set_banner(
                     SharedString::from(format!(
-                        "本地历史导入完成：新增 {imported} 条，更新 {updated} 条，新建目录 {created_folders} 个"
+                        "历史同步完成：新增 {imported} · 更新 {updated} · 新目录 {created_folders}"
                     )),
                     false,
                     cx,
@@ -692,6 +697,23 @@ impl CodegWorkspace {
                     mark_reviewed: true,
                 });
             }
+            SidebarAction::NewChat => {
+                if let Some(fid) = self.default_folder_id() {
+                    self.bridge.send(UiCommand::CreateConversation {
+                        folder_id: fid,
+                        agent_type: self.selected_agent,
+                        title: None,
+                    });
+                } else {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.bridge.send(UiCommand::OpenFolder {
+                            path: dir.display().to_string(),
+                            alias: None,
+                            default_agent: Some(self.selected_agent),
+                        });
+                    }
+                }
+            }
             SidebarAction::CreateConversation {
                 folder_id,
                 agent_type,
@@ -704,16 +726,15 @@ impl CodegWorkspace {
             }
             SidebarAction::PickAndOpenFolder => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    let path_str = dir.display().to_string();
-                    self.open_folder_alias_dialog(path_str, window, cx);
+                    self.bridge.send(UiCommand::OpenFolder {
+                        path: dir.display().to_string(),
+                        alias: None,
+                        default_agent: Some(self.selected_agent),
+                    });
                 }
             }
             SidebarAction::ImportLocalHistory => {
-                self.set_banner(
-                    "正在扫描本机历史（含 Antigravity 双目录 / Claude / Codex / Cursor）…",
-                    false,
-                    cx,
-                );
+                self.set_banner("正在扫描本地对话历史…", false, cx);
                 self.bridge.send(UiCommand::ImportOpenFoldersAndScan);
             }
             SidebarAction::TogglePin {
@@ -780,6 +801,8 @@ impl CodegWorkspace {
             }
             SidebarAction::ToggleMode(m) => {
                 self.sidebar.mode = m;
+                self.prefs.sidebar_folders_mode = matches!(m, SidebarMode::Folders);
+                self.prefs.save(&self.data_dir);
                 cx.notify();
             }
             SidebarAction::ToggleOnlyStarred => {
@@ -791,90 +814,6 @@ impl CodegWorkspace {
                 cx.notify();
             }
         }
-    }
-
-    fn open_folder_alias_dialog(
-        &mut self,
-        path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.folder_alias_input.update(cx, |inp, cx| {
-            inp.set_value("", window, cx);
-        });
-        let alias_entity = self.folder_alias_input.clone();
-        let ws = cx.entity().clone();
-        let initial_focus = std::cell::Cell::new(true);
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if initial_focus.replace(false) {
-                alias_entity.focus_handle(cx).focus(window, cx);
-            }
-            let current_val = alias_entity.read(cx).value().to_string();
-            let valid = contains_at_least_two_hanzi(&current_val);
-            let preview_badge = folder_badge_chars(Some(&current_val), &path);
-            let path_for_ok = path.clone();
-            let ws_for_ok = ws.clone();
-            let alias_for_ok = alias_entity.clone();
-
-            dialog
-                .title("打开项目目录（必填 2 汉字别名）")
-                .w(px(500.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(px(15.5))
-                                .text_color(WarmPalette::ink_muted())
-                                .child(format!("目录路径: {path}")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child("徽章预览:")
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(WarmPalette::accent_soft())
-                                        .text_color(WarmPalette::primary())
-                                        .font_weight(gpui_kit::FontWeight::BOLD)
-                                        .child(preview_badge),
-                                ),
-                        )
-                        .child(Input::new(&alias_entity))
-                        .when(!current_val.is_empty() && !valid, |this| {
-                            this.child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .text_color(WarmPalette::error())
-                                    .child("规范要求：目录别名至少包含 2 个中文汉字"),
-                            )
-                        }),
-                )
-                .on_ok(move |_, window, cx| {
-                    let alias = alias_for_ok.read(cx).value().trim().to_string();
-                    if !contains_at_least_two_hanzi(&alias) {
-                        return false;
-                    }
-                    ws_for_ok.update(cx, |this, cx| {
-                        this.bridge.send(UiCommand::OpenFolderWithAlias {
-                            path: path_for_ok.clone(),
-                            alias: alias.clone(),
-                            default_agent: Some(AgentType::Antigravity),
-                        });
-                        cx.notify();
-                    });
-                    let _ = window;
-                    true
-                })
-        });
     }
 
     fn commit_sidebar_rename(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -969,10 +908,9 @@ impl CodegWorkspace {
         };
         self.user_cursor = Some(pos);
         let row_idx = self.user_row_indices[pos];
-        self.scroller_state
-            .update(cx, |s, cx| {
-                s.scroll_to_item(row_idx, cx);
-            });
+        self.scroller_state.update(cx, |s, cx| {
+            s.scroll_to_item(row_idx, cx);
+        });
         cx.notify();
     }
 
@@ -986,10 +924,9 @@ impl CodegWorkspace {
         };
         self.user_cursor = Some(pos);
         let row_idx = self.user_row_indices[pos];
-        self.scroller_state
-            .update(cx, |s, cx| {
-                s.scroll_to_item(row_idx, cx);
-            });
+        self.scroller_state.update(cx, |s, cx| {
+            s.scroll_to_item(row_idx, cx);
+        });
         cx.notify();
     }
 
@@ -1002,7 +939,9 @@ impl CodegWorkspace {
 impl Render for CodegWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = cx.entity().clone();
-        let aux_px = warm_aux_px(self.base_font_px);
+        let palette = UiPalette::for_mode(self.prefs.mode);
+        let typo = UiTypography::resolve(self.prefs.mode, self.prefs.font_offset_px);
+        let cur_mode = self.prefs.mode;
 
         let sidebar_el = render_sidebar(
             &self.sidebar,
@@ -1013,7 +952,8 @@ impl Render for CodegWorkspace {
             &self.conversations,
             self.active_conversation_id,
             self.selected_agent,
-            self.base_font_px,
+            &palette,
+            &typo,
             {
                 let ws = ws.clone();
                 move |act, window, cx| {
@@ -1022,11 +962,13 @@ impl Render for CodegWorkspace {
             },
         );
 
-        // Header data
-        let folder_badge_info = self.active_folder().map(|f| {
-            let txt = folder_badge_chars(f.alias.as_deref(), &f.name);
-            let (bg, fg) = folder_badge_colors(&f.color, &txt);
-            (txt, bg, fg)
+        let folder_name = self.active_folder().map(|f| {
+            f.alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(f.name.as_str())
+                .to_string()
         });
         let active_title = self
             .active_detail
@@ -1036,250 +978,241 @@ impl Render for CodegWorkspace {
             .filter(|s| !s.is_empty())
             .unwrap_or("新对话")
             .to_string();
-        let active_model_badge = self
-            .active_detail
-            .as_ref()
-            .map(|d| model_badge(d.summary.model.as_deref(), d.summary.agent_type));
         let stats_text = self
             .active_detail
             .as_ref()
-            .map(|d| format_plain_session_stats(d, self.live_usage));
+            .map(|d| format_session_stats(d, self.live_usage));
         let visible_banner = self
             .banner
             .as_ref()
-            .filter(|(_, is_err, ts)| *is_err || ts.elapsed().as_secs() < 10)
+            .filter(|(_, is_err, ts)| *is_err || ts.elapsed().as_secs() < 6)
             .map(|(m, is_err, _)| (m.clone(), *is_err));
         let active_folder_clone = self.active_folder().cloned();
         let cur_agent = self.selected_agent;
 
-        // Feed data snapshots for virtual closure
         let rows_empty = self.feed_rows.is_empty();
         let rows_snapshot = self.feed_rows.clone();
         let expanded_out_snap = self.expanded_outputs.clone();
         let expanded_in_snap = self.expanded_inputs.clone();
-        let base_font = self.base_font_px;
 
         let main_area = div()
             .size_full()
-            .bg(WarmPalette::canvas())
+            .bg(palette.canvas)
             .flex()
             .flex_col()
-            // Compact clean header (NO tab bar)
+            // Compact single-row header (46px)
             .child(
                 div()
                     .w_full()
-                    .bg(WarmPalette::card())
+                    .min_h(px(46.))
+                    .bg(palette.header_bg)
                     .border_b_1()
-                    .border_color(WarmPalette::border())
-                    .px_5()
-                    .py_3()
+                    .border_color(palette.border_subtle)
+                    .px_4()
+                    .py_1p5()
                     .flex()
-                    .flex_col()
-                    .gap_1p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    // Left: breadcrumb folder / title + subtle stats or transient toast
                     .child(
                         div()
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .when_some(folder_badge_info, |this, (txt, bg, fg)| {
-                                        this.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_md()
-                                                .bg(bg)
-                                                .text_color(fg)
-                                                .text_size(px(aux_px))
-                                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                                .child(txt),
-                                        )
-                                    })
-                                    .when(self.header_renaming, |this| {
-                                        let ws = ws.clone();
-                                        this.child(
-                                            div()
-                                                .w(px(360.))
-                                                .child(Input::new(&self.header_rename_input)),
-                                        )
-                                        .child(
-                                            Button::new("hdr-rename-save")
-                                                .primary()
-                                                .small()
-                                                .label("保存")
-                                                .on_click(move |_, w, cx| {
+                            .gap_2()
+                            .when_some(folder_name, |this, fname| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(150.))
+                                        .truncate()
+                                        .text_size(px(typo.aux_px))
+                                        .text_color(palette.ink_muted)
+                                        .child(fname),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(typo.aux_px))
+                                        .text_color(palette.ink_muted)
+                                        .child("/"),
+                                )
+                            })
+                            .when(self.header_renaming, |this| {
+                                let ws = ws.clone();
+                                this.child(
+                                    div()
+                                        .w(px(300.))
+                                        .child(Input::new(&self.header_rename_input).small()),
+                                )
+                                .child(
+                                    Button::new("hdr-rename-save")
+                                        .primary()
+                                        .compact()
+                                        .label("保存")
+                                        .on_click(move |_, w, cx| {
+                                            ws.update(cx, |this, cx| {
+                                                this.commit_header_rename(w, cx)
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(!self.header_renaming, |this| {
+                                let ws = ws.clone();
+                                let title_for_edit = active_title.clone();
+                                this.child(
+                                    div()
+                                        .id("header-conv-title")
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(typo.body_px + 0.5))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.ink)
+                                        .when(self.active_detail.is_some(), |el| {
+                                            el.cursor_pointer().on_click(move |ev, w, cx| {
+                                                if ev.click_count() >= 2 {
+                                                    let t = title_for_edit.clone();
                                                     ws.update(cx, |this, cx| {
-                                                        this.commit_header_rename(w, cx)
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                    .when(!self.header_renaming, |this| {
-                                        let ws = ws.clone();
-                                        let title_for_edit = active_title.clone();
-                                        this.child(
-                                            div()
-                                                .id("header-conv-title")
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(self.base_font_px + 1.0))
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(WarmPalette::ink())
-                                                .when(self.active_detail.is_some(), |el| {
-                                                    el.cursor_pointer().on_click(move |ev, w, cx| {
-                                                        if ev.click_count() >= 2 {
-                                                            let t = title_for_edit.clone();
-                                                            ws.update(cx, |this, cx| {
-                                                                this.header_renaming = true;
-                                                                this.header_rename_input.update(
-                                                                    cx,
-                                                                    |inp, cx| {
-                                                                        inp.set_value(t, w, cx);
-                                                                    },
-                                                                );
-                                                                this.header_rename_input
-                                                                    .focus_handle(cx)
-                                                                    .focus(w, cx);
-                                                                cx.notify();
-                                                            });
-                                                        }
-                                                    })
-                                                })
-                                                .child(if self.active_detail.is_some() {
-                                                    active_title
-                                                } else {
-                                                    "CodeG1 · 护眼原生工作台".to_string()
-                                                }),
-                                        )
-                                    })
-                                    .when_some(active_model_badge, |this, (code, bg, fg)| {
-                                        this.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_md()
-                                                .bg(bg)
-                                                .text_color(fg)
-                                                .text_size(px(aux_px))
-                                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                                .child(code),
-                                        )
-                                    }),
-                            )
-                            // Right toolbar: New chat + Font size controls
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when_some(active_folder_clone, |this, folder| {
-                                        let ws = ws.clone();
-                                        this.child(
-                                            Button::new("hdr-new-chat")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Plus)
-                                                .label("新对话")
-                                                .on_click(move |_, _, cx| {
-                                                    ws.update(cx, |this, _| {
-                                                        this.bridge.send(
-                                                            UiCommand::CreateConversation {
-                                                                folder_id: folder.id,
-                                                                agent_type: cur_agent,
-                                                                title: None,
+                                                        this.header_renaming = true;
+                                                        this.header_rename_input.update(
+                                                            cx,
+                                                            |inp, cx| {
+                                                                inp.set_value(t, w, cx);
                                                             },
                                                         );
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("font-dec")
-                                            .ghost()
-                                            .small()
-                                            .label("A-")
-                                            .on_click({
-                                                let ws = ws.clone();
-                                                move |_, _, cx| {
-                                                    ws.update(cx, |this, cx| {
-                                                        this.adjust_font(-1.5, false, cx)
+                                                        this.header_rename_input
+                                                            .focus_handle(cx)
+                                                            .focus(w, cx);
+                                                        cx.notify();
                                                     });
                                                 }
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("font-reset")
-                                            .ghost()
-                                            .small()
-                                            .label(format!("{}px", self.base_font_px as i32))
-                                            .tooltip("恢复 19px 默认字号 (Cmd+0)")
-                                            .on_click({
-                                                let ws = ws.clone();
-                                                move |_, _, cx| {
-                                                    ws.update(cx, |this, cx| {
-                                                        this.adjust_font(0.0, true, cx)
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("font-inc")
-                                            .ghost()
-                                            .small()
-                                            .label("A+")
-                                            .on_click({
-                                                let ws = ws.clone();
-                                                move |_, _, cx| {
-                                                    ws.update(cx, |this, cx| {
-                                                        this.adjust_font(1.5, false, cx)
-                                                    });
-                                                }
-                                            }),
-                                    ),
-                            ),
-                    )
-                    // Second line: Plain stats & status toast
-                    .when(stats_text.is_some() || visible_banner.is_some(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_3()
-                                .text_size(px(aux_px))
-                                .when_some(stats_text, |el, s| {
+                                            })
+                                        })
+                                        .child(if self.active_detail.is_some() {
+                                            active_title
+                                        } else {
+                                            "Codeg".to_string()
+                                        }),
+                                )
+                            })
+                            .when_some(visible_banner, |this, (msg, is_err)| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(typo.meta_px))
+                                        .text_color(if is_err {
+                                            palette.error
+                                        } else {
+                                            palette.primary
+                                        })
+                                        .child(format!("· {msg}")),
+                                )
+                            })
+                            .when(self.banner.is_none(), |this| {
+                                this.when_some(stats_text, |el, s| {
                                     el.child(
                                         div()
-                                            .text_color(WarmPalette::ink_muted())
-                                            .child(s),
+                                            .flex_shrink_0()
+                                            .text_size(px(typo.meta_px))
+                                            .text_color(palette.ink_muted)
+                                            .child(format!("· {s}")),
                                     )
                                 })
-                                .when_some(visible_banner, |el, (msg, is_err)| {
-                                    el.child(
-                                        div()
-                                            .text_color(if is_err {
-                                                WarmPalette::error()
-                                            } else {
-                                                WarmPalette::primary()
-                                            })
-                                            .child(msg),
-                                    )
-                                }),
-                        )
-                    }),
+                            }),
+                    )
+                    // Right: [浅色 | 深色 | 护眼大字] mode pill + A- / A+ + New chat
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .rounded_lg()
+                                    .bg(palette.muted)
+                                    .p(px(2.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .children([
+                                        AppearanceMode::Light,
+                                        AppearanceMode::Dark,
+                                        AppearanceMode::EyeCare,
+                                    ].into_iter().map(|mode| {
+                                        let ws = ws.clone();
+                                        let btn_id = match mode {
+                                            AppearanceMode::Light => "theme-light",
+                                            AppearanceMode::Dark => "theme-dark",
+                                            AppearanceMode::EyeCare => "theme-eyecare",
+                                        };
+                                        let mut b = Button::new(btn_id)
+                                            .compact()
+                                            .label(mode.label());
+                                        b = if cur_mode == mode {
+                                            b.primary()
+                                        } else {
+                                            b.ghost()
+                                        };
+                                        b.on_click(move |_, _, cx| {
+                                            ws.update(cx, |this, cx| {
+                                                this.set_appearance_mode(mode, cx);
+                                            });
+                                        })
+                                    })),
+                            )
+                            .child(
+                                Button::new("font-dec")
+                                    .ghost()
+                                    .compact()
+                                    .label("A-")
+                                    .tooltip("缩小字号 (Cmd+-)")
+                                    .on_click({
+                                        let ws = ws.clone();
+                                        move |_, _, cx| {
+                                            ws.update(cx, |this, cx| {
+                                                this.adjust_font(-1.0, false, cx)
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("font-inc")
+                                    .ghost()
+                                    .compact()
+                                    .label("A+")
+                                    .tooltip("放大字号 (Cmd+=)")
+                                    .on_click({
+                                        let ws = ws.clone();
+                                        move |_, _, cx| {
+                                            ws.update(cx, |this, cx| {
+                                                this.adjust_font(1.0, false, cx)
+                                            });
+                                        }
+                                    }),
+                            )
+                            .when_some(active_folder_clone, |this, folder| {
+                                let ws = ws.clone();
+                                this.child(
+                                    Button::new("hdr-new-chat")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("新建")
+                                        .on_click(move |_, _, cx| {
+                                            ws.update(cx, |this, _| {
+                                                this.bridge.send(UiCommand::CreateConversation {
+                                                    folder_id: folder.id,
+                                                    agent_type: cur_agent,
+                                                    title: None,
+                                                });
+                                            });
+                                        }),
+                                )
+                            }),
+                    ),
             )
             // Message feed region (virtualized)
             .child(render_message_region(
@@ -1295,7 +1228,8 @@ impl Render for CodegWorkspace {
                     render_feed_row(
                         idx,
                         row,
-                        base_font,
+                        &palette,
+                        &typo,
                         &expanded_out_snap,
                         &expanded_in_snap,
                         move |key, row_idx, _, cx| {
@@ -1328,7 +1262,8 @@ impl Render for CodegWorkspace {
                 },
                 self.user_row_indices.len(),
                 self.user_cursor,
-                self.base_font_px,
+                &palette,
+                &typo,
                 {
                     let ws = cx.entity().clone();
                     move |_, cx| ws.update(cx, |this, cx| this.jump_prev_prompt(cx))
@@ -1347,7 +1282,8 @@ impl Render for CodegWorkspace {
                 let ws = cx.entity().clone();
                 this.child(render_permission_banner(
                     perm,
-                    self.base_font_px,
+                    &palette,
+                    &typo,
                     move |cid, rid, oid, _, cx| {
                         ws.update(cx, |this, cx| {
                             this.pending_permission = None;
@@ -1368,7 +1304,8 @@ impl Render for CodegWorkspace {
                 let ws_sub = cx.entity().clone();
                 this.child(render_question_banner(
                     card,
-                    self.base_font_px,
+                    &palette,
+                    &typo,
                     move |q_idx, lbl, _, cx| {
                         ws_s.update(cx, |this, cx| {
                             if let Some(q) = &mut this.pending_question {
@@ -1404,7 +1341,7 @@ impl Render for CodegWorkspace {
                     },
                 ))
             })
-            // Bottom composer capsule
+            // Antigravity-style clean bottom composer
             .child(render_composer(
                 &self.composer_textarea,
                 &self.agents,
@@ -1414,8 +1351,8 @@ impl Render for CodegWorkspace {
                 &self.live_config_options,
                 self.live_modes.as_ref(),
                 self.live_turn.active,
-                self.active_folder().is_some(),
-                self.base_font_px,
+                &palette,
+                &typo,
                 {
                     let ws = cx.entity().clone();
                     move |at, _, cx| {
@@ -1477,15 +1414,15 @@ impl Render for CodegWorkspace {
 
         div()
             .size_full()
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.adjust_font(1.5, false, cx)))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.adjust_font(-1.5, false, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.adjust_font(1.0, false, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.adjust_font(-1.0, false, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.adjust_font(0.0, true, cx)))
             .child(
                 h_resizable("codeg-workspace-split")
                     .child(
                         resizable_panel()
-                            .size(px(330.))
-                            .size_range(px(250.)..px(500.))
+                            .size(px(280.))
+                            .size_range(px(220.)..px(440.))
                             .child(sidebar_el),
                     )
                     .child(resizable_panel().child(main_area)),
@@ -1493,29 +1430,20 @@ impl Render for CodegWorkspace {
     }
 }
 
-fn format_plain_session_stats(
-    detail: &DbConversationDetail,
-    live_usage: Option<(u64, u64)>,
-) -> String {
-    let mut parts = vec![
-        format!("{} 轮对话", detail.turns.len()),
-        agent_display_name(detail.summary.agent_type).to_string(),
-    ];
+fn format_session_stats(detail: &DbConversationDetail, live_usage: Option<(u64, u64)>) -> String {
+    let mut parts = vec![format!("{} 轮", detail.turns.len())];
 
     if let Some(stats) = &detail.session_stats {
         if let Some(u) = &stats.total_usage {
             let total_in = u.input_tokens + u.cache_read_input_tokens;
             parts.push(format!(
-                "已读≈{} · 已答≈{}",
+                "{} / {}",
                 format_plain_tokens(total_in),
                 format_plain_tokens(u.output_tokens)
             ));
         }
         if stats.total_duration_ms > 0 {
-            parts.push(format!(
-                "耗时 {}",
-                format_plain_duration(stats.total_duration_ms)
-            ));
+            parts.push(format_plain_duration(stats.total_duration_ms));
         }
         if let (Some(used), Some(max)) = (
             stats.context_window_used_tokens,
@@ -1523,13 +1451,13 @@ fn format_plain_session_stats(
         ) {
             if max > 0 {
                 let pct = (used as f64 * 100.0 / max as f64).min(100.0);
-                parts.push(format!("上下文记忆占用 {pct:.0}%"));
+                parts.push(format!("上下文 {pct:.0}%"));
             }
         }
     } else if let Some((used, size)) = live_usage {
         if size > 0 {
             let pct = (used as f64 * 100.0 / size as f64).min(100.0);
-            parts.push(format!("实时上下文 {pct:.0}%"));
+            parts.push(format!("上下文 {pct:.0}%"));
         }
     }
 

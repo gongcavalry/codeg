@@ -1,13 +1,13 @@
-//! Block-virtualized, editorial-grade conversation feed powered by GPUI `MessageScroller`
-//! and `TextView::markdown`.
+//! Block-virtualized, minimalist conversation feed powered by GPUI
+//! `MessageScroller` and `TextView::markdown`.
 //!
-//! Design principles:
-//! - Warm paper canvas (`#f5efe2`) with generous margins and max reading width (`920px`).
-//! - Assistant prose sits cleanly on the paper without heavy boxes.
-//! - Thinking blocks are always expanded, styled with a slim 3px warm rail and Sparkles icon.
-//! - Consecutive `ToolUse` + `ToolResult` pairs merge into one crisp card with a human-readable
-//!   one-line summary of the input, expandable raw args, and syntax/mono output.
-//! - Only rows in the active viewport (±400px overscan) are laid out via `MessageScroller`.
+//! Styled cleanly like Antigravity / upstream Codeg:
+//! - Max 820px reading column centered on the canvas
+//! - User turns in clean right-aligned soft pill bubbles
+//! - Thinking blocks expanded with a subtle 2px left rail
+//! - `ToolUse` + `ToolResult` merged into compact Antigravity-style steps
+//!   (single-line step bar when there is no output; clean output card when present)
+//! - Virtualized row layout via `MessageScroller` (`ListState` + `FollowMode::Tail`)
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,27 +18,27 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::Icon;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, IntoElement, ParentElement as _, SharedString,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::backend_bridge::{PendingPermissionCard, PendingQuestionCard};
-use crate::badges::{format_plain_duration, format_plain_tokens, model_badge, summarize_tool_call};
-use crate::theme::{WarmPalette, warm_aux_px, warm_mono_px};
+use crate::badges::{
+    agent_display_name, agent_icon, format_plain_duration, format_plain_tokens,
+    summarize_tool_call,
+};
+use crate::theme::{UiPalette, UiTypography};
 
-const COLLAPSED_LONG_OUTPUT_HEAD: usize = 20;
+const COLLAPSED_LONG_OUTPUT_HEAD: usize = 14;
 const COLLAPSED_LONG_OUTPUT_TAIL: usize = 4;
-const LONG_OUTPUT_THRESHOLD: usize = 28;
+const LONG_OUTPUT_THRESHOLD: usize = 20;
 
 #[derive(Debug, Clone)]
 pub enum FeedRow {
     UserTurn {
-        order: usize,
         text: String,
-        time_label: String,
     },
     AssistantHeader {
         model: Option<String>,
@@ -191,17 +191,15 @@ pub fn build_feed_rows(
 ) -> (Vec<FeedRow>, Vec<usize>) {
     let mut rows = Vec::new();
     let mut user_row_indices = Vec::new();
-    let mut user_counter = 0usize;
 
     for (turn_idx, turn) in turns.iter().enumerate() {
         let local_time = turn
             .timestamp
             .with_timezone(&chrono::Local)
-            .format("%m-%d %H:%M")
+            .format("%H:%M")
             .to_string();
 
         if matches!(turn.role, TurnRole::User) {
-            user_counter += 1;
             let mut combined = Vec::new();
             for b in &turn.blocks {
                 match b {
@@ -212,16 +210,14 @@ pub fn build_feed_rows(
                     }
                     ContentBlock::Image { mime_type, uri, .. } => {
                         let label = uri.as_deref().unwrap_or(mime_type.as_str());
-                        combined.push(format!("`[图片附件: {label}]`"));
+                        combined.push(format!("`[图片: {label}]`"));
                     }
                     _ => {}
                 }
             }
             user_row_indices.push(rows.len());
             rows.push(FeedRow::UserTurn {
-                order: user_counter,
                 text: combined.join("\n\n"),
-                time_label: local_time,
             });
             continue;
         }
@@ -234,7 +230,7 @@ pub fn build_feed_rows(
         }
         if let Some(u) = &turn.usage {
             if u.output_tokens > 0 {
-                meta_parts.push(format!("生成≈{}字", format_plain_tokens(u.output_tokens)));
+                meta_parts.push(format!("{} tokens", format_plain_tokens(u.output_tokens)));
             }
         }
 
@@ -321,7 +317,7 @@ pub fn build_feed_rows(
                     if !out.trim().is_empty() || *is_error || exit_code.is_some() {
                         rows.push(FeedRow::ToolCard {
                             key: format!("t{turn_idx}-r{blk_idx}"),
-                            tool_name: "工具输出".to_string(),
+                            tool_name: "Output".to_string(),
                             summary: String::new(),
                             raw_input: None,
                             output: out,
@@ -357,7 +353,7 @@ pub fn build_feed_rows(
                 ContentBlock::ImageGeneration { revised_prompt, .. } => {
                     let label = revised_prompt.as_deref().unwrap_or("生成图片");
                     rows.push(FeedRow::AssistantProse {
-                        markdown: format!("`[图片生成: {label}]`"),
+                        markdown: format!("`[生成图片: {label}]`"),
                     });
                 }
             }
@@ -369,7 +365,7 @@ pub fn build_feed_rows(
             model: live.model_name.clone(),
             agent_type,
             time_label: "实时".to_string(),
-            meta_label: "正在生成…".to_string(),
+            meta_label: "生成中…".to_string(),
             is_live: true,
         });
         for (idx, blk) in live.blocks.iter().enumerate() {
@@ -427,78 +423,41 @@ pub fn truncate_tool_output(raw: &str, expanded: bool) -> (String, usize, bool) 
     }
     let omitted = total.saturating_sub(COLLAPSED_LONG_OUTPUT_HEAD + COLLAPSED_LONG_OUTPUT_TAIL);
     let mut out = lines[..COLLAPSED_LONG_OUTPUT_HEAD].join("\n");
-    out.push_str(&format!("\n\n…（中间已略去 {omitted} 行，点击下方展开全部 {total} 行）…\n\n"));
+    out.push_str(&format!("\n\n…（省略中间 {omitted} 行，共 {total} 行）…\n\n"));
     out.push_str(&lines[total - COLLAPSED_LONG_OUTPUT_TAIL..].join("\n"));
     (out, total, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_feed_row(
     idx: usize,
     row: &FeedRow,
-    base_font_px: f32,
+    palette: &UiPalette,
+    typo: &UiTypography,
     expanded_outputs: &HashSet<String>,
     expanded_inputs: &HashSet<String>,
     on_toggle_output: impl Fn(String, usize, &mut Window, &mut App) + 'static,
     on_toggle_input: impl Fn(String, usize, &mut Window, &mut App) + 'static,
     on_notify: impl Fn(SharedString, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let aux_px = warm_aux_px(base_font_px);
-    let mono_px = warm_mono_px(base_font_px);
-
     let inner = match row {
-        FeedRow::UserTurn {
-            order,
-            text,
-            time_label,
-        } => div()
+        FeedRow::UserTurn { text } => div()
             .w_full()
+            .pt_2()
             .flex()
             .justify_end()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(760.))
-                    .bg(WarmPalette::user_bubble())
-                    .border_1()
-                    .border_color(WarmPalette::border())
+                    .max_w(px(640.))
+                    .bg(palette.user_bubble)
                     .rounded_2xl()
-                    .px_5()
-                    .py_3p5()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                    .px_4()
+                    .py_2p5()
+                    .text_size(px(typo.body_px))
+                    .line_height(gpui_kit::relative(1.6))
+                    .text_color(palette.ink)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_size(px(aux_px))
-                                    .text_color(WarmPalette::primary())
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(format!("#{order} 我的提问")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(aux_px))
-                                    .text_color(WarmPalette::ink_muted())
-                                    .child(time_label.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(base_font_px))
-                            .line_height(gpui_kit::relative(1.65))
-                            .text_color(WarmPalette::ink())
-                            .child(
-                                TextView::markdown(("user-md", idx), text.clone())
-                                    .selectable(true),
-                            ),
+                        TextView::markdown(("user-md", idx), text.clone()).selectable(true),
                     ),
             )
             .into_any_element(),
@@ -510,44 +469,41 @@ pub fn render_feed_row(
             meta_label,
             is_live,
         } => {
-            let (m_code, m_bg, m_fg) = model_badge(model.as_deref(), *agent_type);
+            let label = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| agent_display_name(*agent_type))
+                .to_string();
+
             div()
                 .w_full()
-                .pt_2()
+                .pt_3()
+                .pb_0p5()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_2()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2p5()
+                        .gap_1p5()
                         .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(m_bg)
-                                .text_color(m_fg)
-                                .text_size(px(aux_px))
-                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                .child(m_code),
+                            Icon::new(agent_icon(*agent_type))
+                                .xsmall()
+                                .text_color(palette.primary),
                         )
                         .child(
                             div()
-                                .text_size(px(aux_px))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_size(px(typo.aux_px))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(if *is_live {
-                                    WarmPalette::primary()
+                                    palette.primary
                                 } else {
-                                    WarmPalette::ink()
+                                    palette.ink_secondary
                                 })
-                                .child(
-                                    model
-                                        .clone()
-                                        .unwrap_or_else(|| "助手回复".to_string()),
-                                ),
+                                .child(label),
                         ),
                 )
                 .child(
@@ -555,8 +511,8 @@ pub fn render_feed_row(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .text_size(px(aux_px))
-                        .text_color(WarmPalette::ink_muted())
+                        .text_size(px(typo.meta_px))
+                        .text_color(palette.ink_muted)
                         .when(!meta_label.is_empty(), |this| this.child(meta_label.clone()))
                         .child(time_label.clone()),
                 )
@@ -565,33 +521,31 @@ pub fn render_feed_row(
 
         FeedRow::Thinking { text } => div()
             .w_full()
-            .pl_4()
-            .border_l_3()
-            .border_color(WarmPalette::thinking_rail())
-            .py_1()
+            .pl_3()
+            .border_l_2()
+            .border_color(palette.thinking_rail)
+            .py_0p5()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_1()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .text_size(px(aux_px))
+                    .gap_1()
+                    .text_size(px(typo.meta_px))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(WarmPalette::primary())
-                    .child(Icon::new(IconName::Sparkles).small())
-                    .child("思考过程"),
+                    .text_color(palette.ink_muted)
+                    .child("思考"),
             )
             .child(
                 div()
                     .w_full()
-                    .text_size(px((base_font_px - 1.5).max(15.5)))
-                    .line_height(gpui_kit::relative(1.6))
-                    .text_color(WarmPalette::ink_muted())
+                    .text_size(px(typo.sidebar_px))
+                    .line_height(gpui_kit::relative(1.58))
+                    .text_color(palette.ink_muted)
                     .child(
-                        TextView::markdown(("think-md", idx), text.clone())
-                            .selectable(true),
+                        TextView::markdown(("think-md", idx), text.clone()).selectable(true),
                     ),
             )
             .into_any_element(),
@@ -612,202 +566,213 @@ pub fn render_feed_row(
             let (shown_output, total_lines, is_truncated) =
                 truncate_tool_output(output, out_expanded);
 
+            let has_body = !shown_output.trim().is_empty() || inp_expanded || *is_error;
             let border_col = if *is_error {
-                WarmPalette::error()
+                palette.error
             } else {
-                WarmPalette::border()
+                palette.border_subtle
             };
             let bg_col = if *is_error {
-                WarmPalette::error_bg()
+                palette.error_bg
             } else {
-                WarmPalette::card()
+                palette.card
             };
 
             let key_for_in = key.clone();
             let key_for_out = key.clone();
             let output_to_copy = output.clone();
 
-            div()
+            let header_row = div()
                 .w_full()
-                .rounded_xl()
-                .bg(bg_col)
-                .border_1()
-                .border_color(border_col)
-                .px_4()
-                .py_3()
                 .flex()
-                .flex_col()
+                .items_center()
+                .justify_between()
                 .gap_2()
                 .child(
                     div()
-                        .w_full()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap_3()
+                        .gap_1p5()
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_color(WarmPalette::primary())
-                                        .child(Icon::new(icon_name).small()),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(WarmPalette::muted())
-                                        .text_size(px(aux_px))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(WarmPalette::ink())
-                                        .child(tool_name.clone()),
-                                )
-                                .when(!summary.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(aux_px))
-                                            .font_family("Menlo")
-                                            .text_color(WarmPalette::ink_muted())
-                                            .child(summary.clone()),
-                                    )
-                                }),
+                            Icon::new(icon_name)
+                                .xsmall()
+                                .text_color(palette.ink_muted),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
                                 .flex_shrink_0()
-                                .when_some(*exit_code, |this, ec| {
-                                    this.child(
-                                        div()
-                                            .text_size(px(aux_px))
-                                            .text_color(if ec == 0 {
-                                                WarmPalette::success()
-                                            } else {
-                                                WarmPalette::error()
-                                            })
-                                            .child(format!("退出 {ec}")),
-                                    )
-                                })
-                                .when(exit_code.is_none(), |this| {
-                                    let st_icon = if *is_error {
-                                        Icon::new(IconName::X).text_color(WarmPalette::error())
-                                    } else if status.as_deref() == Some("completed") {
-                                        Icon::new(IconName::Check)
-                                            .text_color(WarmPalette::success())
-                                    } else {
-                                        Icon::new(IconName::RefreshCw)
-                                            .text_color(WarmPalette::in_progress())
-                                    };
-                                    this.child(st_icon.small())
-                                })
-                                .when(raw_input.is_some(), |this| {
-                                    this.child(
-                                        Button::new(("tool-in-btn", idx))
-                                            .ghost()
-                                            .compact()
-                                            .label(if inp_expanded { "收起参数" } else { "参数" })
-                                            .on_click(move |_, window, cx| {
-                                                on_toggle_input(key_for_in.clone(), idx, window, cx);
-                                            }),
-                                    )
-                                })
-                                .when(!output_to_copy.trim().is_empty(), |this| {
-                                    this.child(
-                                        Button::new(("tool-copy-btn", idx))
-                                            .ghost()
-                                            .compact()
-                                            .icon(IconName::Copy)
-                                            .on_click(move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    output_to_copy.clone(),
-                                                ));
-                                                on_notify("工具输出已复制".into(), window, cx);
-                                            }),
-                                    )
-                                }),
-                        ),
+                                .text_size(px(typo.aux_px))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.ink_secondary)
+                                .child(tool_name.clone()),
+                        )
+                        .when(!summary.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(typo.meta_px))
+                                    .font_family("Menlo")
+                                    .text_color(palette.ink_muted)
+                                    .child(summary.clone()),
+                            )
+                        }),
                 )
-                .when(inp_expanded, |this| {
-                    if let Some(raw_in) = raw_input {
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .when_some(*exit_code, |this, ec| {
+                            this.child(
+                                div()
+                                    .text_size(px(typo.meta_px))
+                                    .text_color(if ec == 0 {
+                                        palette.success
+                                    } else {
+                                        palette.error
+                                    })
+                                    .child(format!("exit {ec}")),
+                            )
+                        })
+                        .when(exit_code.is_none(), |this| {
+                            let st_icon = if *is_error {
+                                Icon::new(IconName::X).text_color(palette.error)
+                            } else if status.as_deref() == Some("completed") {
+                                Icon::new(IconName::Check).text_color(palette.success)
+                            } else {
+                                Icon::new(IconName::RefreshCw).text_color(palette.in_progress)
+                            };
+                            this.child(st_icon.xsmall())
+                        })
+                        .when(raw_input.is_some(), |this| {
+                            this.child(
+                                Button::new(("tool-in-btn", idx))
+                                    .ghost()
+                                    .compact()
+                                    .label(if inp_expanded { "收起" } else { "参数" })
+                                    .on_click(move |_, window, cx| {
+                                        on_toggle_input(key_for_in.clone(), idx, window, cx);
+                                    }),
+                            )
+                        })
+                        .when(!output_to_copy.trim().is_empty(), |this| {
+                            this.child(
+                                Button::new(("tool-copy-btn", idx))
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Copy)
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            output_to_copy.clone(),
+                                        ));
+                                        on_notify("已复制工具输出".into(), window, cx);
+                                    }),
+                            )
+                        }),
+                );
+
+            if !has_body {
+                div()
+                    .w_full()
+                    .rounded_lg()
+                    .bg(bg_col)
+                    .border_1()
+                    .border_color(border_col)
+                    .px_2p5()
+                    .py_1()
+                    .child(header_row)
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .rounded_xl()
+                    .bg(bg_col)
+                    .border_1()
+                    .border_color(border_col)
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(header_row)
+                    .when(inp_expanded, |this| {
+                        if let Some(raw_in) = raw_input {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .rounded_lg()
+                                    .bg(palette.muted)
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .font_family("Menlo")
+                                    .text_size(px(typo.mono_px))
+                                    .text_color(palette.ink_secondary)
+                                    .child(raw_in.clone()),
+                            )
+                        } else {
+                            this
+                        }
+                    })
+                    .when(!shown_output.trim().is_empty(), |this| {
                         this.child(
                             div()
                                 .w_full()
                                 .rounded_lg()
-                                .bg(WarmPalette::muted())
+                                .bg(palette.muted)
                                 .px_3()
                                 .py_2()
                                 .font_family("Menlo")
-                                .text_size(px(mono_px))
-                                .text_color(WarmPalette::ink_muted())
-                                .child(raw_in.clone()),
+                                .text_size(px(typo.mono_px))
+                                .line_height(gpui_kit::relative(1.48))
+                                .text_color(palette.ink)
+                                .child(shown_output),
                         )
-                    } else {
-                        this
-                    }
-                })
-                .when(!shown_output.trim().is_empty(), |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .rounded_lg()
-                            .bg(WarmPalette::muted())
-                            .px_3p5()
-                            .py_2p5()
-                            .font_family("Menlo")
-                            .text_size(px(mono_px))
-                            .line_height(gpui_kit::relative(1.5))
-                            .text_color(WarmPalette::ink())
-                            .child(shown_output),
+                    })
+                    .when(
+                        is_truncated || (out_expanded && total_lines > LONG_OUTPUT_THRESHOLD),
+                        |this| {
+                            this.child(
+                                div().flex().justify_start().child(
+                                    Button::new(("tool-expand-btn", idx))
+                                        .ghost()
+                                        .compact()
+                                        .label(if out_expanded {
+                                            "收起输出".to_string()
+                                        } else {
+                                            format!("展开全部 ({total_lines} 行)")
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            on_toggle_output(key_for_out.clone(), idx, window, cx);
+                                        }),
+                                ),
+                            )
+                        },
                     )
-                })
-                .when(is_truncated || (out_expanded && total_lines > LONG_OUTPUT_THRESHOLD), |this| {
-                    this.child(
-                        div().flex().justify_start().child(
-                            Button::new(("tool-expand-btn", idx))
-                                .ghost()
-                                .compact()
-                                .label(if out_expanded {
-                                    "收起超长输出".to_string()
-                                } else {
-                                    format!("展开全部输出 ({total_lines} 行)")
-                                })
-                                .on_click(move |_, window, cx| {
-                                    on_toggle_output(key_for_out.clone(), idx, window, cx);
-                                }),
-                        ),
-                    )
-                })
-                .into_any_element()
+                    .into_any_element()
+            }
         }
 
         FeedRow::AssistantProse { markdown } => {
             let text_for_copy = markdown.clone();
             div()
                 .w_full()
-                .py_1()
+                .py_0p5()
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap_1()
                 .child(
                     div()
                         .w_full()
-                        .text_size(px(base_font_px))
-                        .line_height(gpui_kit::relative(1.68))
-                        .text_color(WarmPalette::ink())
+                        .text_size(px(typo.body_px))
+                        .line_height(gpui_kit::relative(1.65))
+                        .text_color(palette.ink)
                         .child(
-                            TextView::markdown(("asst-md", idx), markdown.clone())
-                                .selectable(true),
+                            TextView::markdown(("asst-md", idx), markdown.clone()).selectable(true),
                         ),
                 )
                 .child(
@@ -816,12 +781,12 @@ pub fn render_feed_row(
                             .ghost()
                             .compact()
                             .icon(IconName::Copy)
-                            .label("复制回复")
+                            .tooltip("复制回复")
                             .on_click(move |_, window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     text_for_copy.clone(),
                                 ));
-                                on_notify("回复内容已复制到剪贴板".into(), window, cx);
+                                on_notify("已复制回复内容".into(), window, cx);
                             }),
                     ),
                 )
@@ -831,51 +796,47 @@ pub fn render_feed_row(
         FeedRow::TurnError { message } => div()
             .w_full()
             .rounded_xl()
-            .bg(WarmPalette::error_bg())
+            .bg(palette.error_bg)
             .border_1()
-            .border_color(WarmPalette::error())
-            .px_4()
-            .py_3()
+            .border_color(palette.error)
+            .px_3p5()
+            .py_2p5()
             .flex()
             .items_start()
             .gap_2()
             .child(
                 Icon::new(IconName::ShieldAlert)
                     .small()
-                    .text_color(WarmPalette::error()),
+                    .text_color(palette.error),
             )
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(base_font_px))
-                    .text_color(WarmPalette::error())
+                    .text_size(px(typo.aux_px))
+                    .text_color(palette.error)
                     .child(format!("执行异常: {message}")),
             )
             .into_any_element(),
 
         FeedRow::StreamingBanner => div()
             .w_full()
-            .rounded_lg()
-            .bg(WarmPalette::accent_soft())
-            .px_4()
-            .py_2()
+            .py_1()
             .flex()
             .items_center()
-            .gap_2()
-            .text_size(px(aux_px))
-            .text_color(WarmPalette::primary())
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
-            .child(Icon::new(IconName::RefreshCw).small())
-            .child("Agent 正在实时生成响应…")
+            .gap_1p5()
+            .text_size(px(typo.meta_px))
+            .text_color(palette.primary)
+            .child(Icon::new(IconName::RefreshCw).xsmall())
+            .child("正在生成…")
             .into_any_element(),
     };
 
-    // Centered editorial column max 920px on the warm canvas
     div()
         .w_full()
+        .px_6()
         .flex()
         .justify_center()
-        .child(div().w_full().max_w(px(920.)).child(inner))
+        .child(div().w_full().max_w(px(820.)).child(inner))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -885,19 +846,18 @@ pub fn render_message_region(
     row_renderer: impl FnMut(usize, &mut Window, &mut App) -> gpui_kit::AnyElement + 'static,
     user_count: usize,
     user_cursor: Option<usize>,
-    base_font_px: f32,
+    palette: &UiPalette,
+    typo: &UiTypography,
     on_prev_prompt: impl Fn(&mut Window, &mut App) + 'static,
     on_next_prompt: impl Fn(&mut Window, &mut App) + 'static,
     on_scroll_bottom: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let aux_px = warm_aux_px(base_font_px);
-
     div()
         .relative()
         .flex_1()
         .min_h_0()
         .w_full()
-        .bg(WarmPalette::canvas())
+        .bg(palette.canvas)
         .when(rows_empty, |this| {
             this.child(
                 div()
@@ -906,24 +866,24 @@ pub fn render_message_region(
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_3()
+                    .gap_2p5()
                     .child(
-                        Icon::new(IconName::Bot)
+                        Icon::new(IconName::Sparkles)
                             .large()
-                            .text_color(WarmPalette::primary()),
+                            .text_color(palette.primary),
                     )
                     .child(
                         div()
-                            .text_size(px(base_font_px + 2.0))
+                            .text_size(px(typo.body_px + 4.0))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(WarmPalette::ink())
-                            .child("CodeG1 · 护眼原生工作台"),
+                            .text_color(palette.ink)
+                            .child("开始新对话"),
                     )
                     .child(
                         div()
-                            .text_size(px(aux_px))
-                            .text_color(WarmPalette::ink_muted())
-                            .child("点击左侧对话即可阅读历史，或在下方直接向 Antigravity (AGY) 提问"),
+                            .text_size(px(typo.aux_px))
+                            .text_color(palette.ink_muted)
+                            .child("在下方输入问题，或从左侧选择历史会话"),
                     ),
             )
         })
@@ -931,66 +891,60 @@ pub fn render_message_region(
             this.child(
                 MessageScroller::new("codeg-feed-scroller", scroller_state, row_renderer)
                     .size_full()
-                    .with_bottom_fade(WarmPalette::canvas())
+                    .with_bottom_fade(palette.canvas)
                     .with_jump_button_label("回到底部"),
             )
         })
-        // Bottom-centered floating user-prompt navigation rail (`↑` / `↓` / `⤓`)
-        .when(user_count > 0, |this| {
+        // Compact bottom-right prompt navigation pill when there are 2+ user prompts
+        .when(user_count >= 2, |this| {
             let cursor_label = match user_cursor {
                 Some(idx) => format!("{}/{}", idx + 1, user_count),
-                None => format!("共{user_count}问"),
+                None => format!("{user_count}"),
             };
             this.child(
                 div()
                     .absolute()
                     .bottom_3()
-                    .left_0()
-                    .right_0()
+                    .right_5()
+                    .rounded_full()
+                    .bg(palette.card)
+                    .border_1()
+                    .border_color(palette.border)
+                    .px_2()
+                    .py_0p5()
                     .flex()
-                    .justify_center()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("rail-prev")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::ArrowUp)
+                            .tooltip("上一条提问")
+                            .on_click(move |_, w, cx| on_prev_prompt(w, cx)),
+                    )
                     .child(
                         div()
-                            .rounded_full()
-                            .bg(WarmPalette::card())
-                            .border_1()
-                            .border_color(WarmPalette::border())
-                            .px_3()
-                            .py_1()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Button::new("rail-prev")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::ArrowUp)
-                                    .label("上一提问")
-                                    .on_click(move |_, w, cx| on_prev_prompt(w, cx)),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .text_size(px(aux_px))
-                                    .text_color(WarmPalette::ink_muted())
-                                    .child(cursor_label),
-                            )
-                            .child(
-                                Button::new("rail-next")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::ArrowDown)
-                                    .label("下一提问")
-                                    .on_click(move |_, w, cx| on_next_prompt(w, cx)),
-                            )
-                            .child(
-                                Button::new("rail-bottom")
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::ChevronsDown)
-                                    .label("到底部")
-                                    .on_click(move |_, w, cx| on_scroll_bottom(w, cx)),
-                            ),
+                            .px_1()
+                            .text_size(px(typo.meta_px))
+                            .text_color(palette.ink_muted)
+                            .child(cursor_label),
+                    )
+                    .child(
+                        Button::new("rail-next")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::ArrowDown)
+                            .tooltip("下一条提问")
+                            .on_click(move |_, w, cx| on_next_prompt(w, cx)),
+                    )
+                    .child(
+                        Button::new("rail-bottom")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::ChevronsDown)
+                            .tooltip("跳到底部")
+                            .on_click(move |_, w, cx| on_scroll_bottom(w, cx)),
                     ),
             )
         })
@@ -998,27 +952,27 @@ pub fn render_message_region(
 
 pub fn render_permission_banner(
     perm: &PendingPermissionCard,
-    base_font_px: f32,
+    palette: &UiPalette,
+    typo: &UiTypography,
     on_pick: impl Fn(String, String, String, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let aux_px = warm_aux_px(base_font_px);
     div()
         .w_full()
         .flex()
         .justify_center()
-        .px_4()
+        .px_6()
         .child(
             div()
                 .w_full()
-                .max_w(px(920.))
+                .max_w(px(820.))
                 .rounded_xl()
-                .bg(WarmPalette::card())
-                .border_2()
-                .border_color(WarmPalette::primary())
-                .p_4()
+                .bg(palette.card)
+                .border_1()
+                .border_color(palette.primary)
+                .p_3p5()
                 .flex()
                 .flex_col()
-                .gap_2p5()
+                .gap_2()
                 .child(
                     div()
                         .flex()
@@ -1028,19 +982,19 @@ pub fn render_permission_banner(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .text_size(px(base_font_px))
+                                .gap_1p5()
+                                .text_size(px(typo.aux_px))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(WarmPalette::primary())
+                                .text_color(palette.primary)
                                 .child(Icon::new(IconName::ShieldAlert).small())
-                                .child(format!("请求操作确认: {}", perm.tool_title)),
+                                .child(format!("请求确认: {}", perm.tool_title)),
                         )
                         .when(perm.queued > 0, |this| {
                             this.child(
                                 div()
-                                    .text_size(px(aux_px))
-                                    .text_color(WarmPalette::ink_muted())
-                                    .child(format!("队列后续还有 {} 项", perm.queued)),
+                                    .text_size(px(typo.meta_px))
+                                    .text_color(palette.ink_muted)
+                                    .child(format!("队列后续 {} 项", perm.queued)),
                             )
                         }),
                 )
@@ -1049,24 +1003,26 @@ pub fn render_permission_banner(
                         div()
                             .w_full()
                             .rounded_lg()
-                            .bg(WarmPalette::muted())
+                            .bg(palette.muted)
                             .p_2p5()
                             .font_family("Menlo")
-                            .text_size(px(warm_mono_px(base_font_px)))
-                            .text_color(WarmPalette::ink_muted())
+                            .text_size(px(typo.mono_px))
+                            .text_color(palette.ink_secondary)
                             .child(perm.tool_detail.clone()),
                     )
                 })
                 .child(
-                    div().flex().flex_wrap().gap_2().children(
+                    div().flex().flex_wrap().gap_1p5().children(
                         perm.options.iter().enumerate().map(|(i, opt)| {
                             let cid = perm.connection_id.clone();
                             let rid = perm.request_id.clone();
                             let oid = opt.option_id.clone();
                             let cb = on_pick.clone();
-                            let mut btn = Button::new(("perm-opt", i)).label(opt.name.clone());
+                            let mut btn = Button::new(("perm-opt", i)).small().label(opt.name.clone());
                             if opt.kind.contains("allow_once") {
                                 btn = btn.primary();
+                            } else {
+                                btn = btn.outline();
                             }
                             btn.on_click(move |_, w, cx| {
                                 cb(cid.clone(), rid.clone(), oid.clone(), w, cx);
@@ -1079,12 +1035,12 @@ pub fn render_permission_banner(
 
 pub fn render_question_banner(
     card: &PendingQuestionCard,
-    base_font_px: f32,
+    palette: &UiPalette,
+    typo: &UiTypography,
     on_toggle_single: impl Fn(usize, String, &mut Window, &mut App) + Clone + 'static,
     on_toggle_multi: impl Fn(usize, String, &mut Window, &mut App) + Clone + 'static,
     on_submit: impl Fn(String, String, QuestionAnswer, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let aux_px = warm_aux_px(base_font_px);
     let cid = card.connection_id.clone();
     let qid = card.question_id.clone();
     let card_snapshot = card.clone();
@@ -1092,24 +1048,24 @@ pub fn render_question_banner(
     let cid_skip = cid.clone();
     let qid_skip = qid.clone();
 
-    div().w_full().flex().justify_center().px_4().child(
+    div().w_full().flex().justify_center().px_6().child(
         div()
             .w_full()
-            .max_w(px(920.))
+            .max_w(px(820.))
             .rounded_xl()
-            .bg(WarmPalette::card())
-            .border_2()
-            .border_color(WarmPalette::pending_review())
-            .p_4()
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.pending_review)
+            .p_3p5()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2p5()
             .child(
                 div()
-                    .text_size(px(base_font_px))
+                    .text_size(px(typo.aux_px))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(WarmPalette::pending_review())
-                    .child("Agent 向你确认需求选项"),
+                    .text_color(palette.pending_review)
+                    .child("Agent 向你确认选项"),
             )
             .children(card.questions.iter().enumerate().map(|(q_idx, spec)| {
                 let single_sel = card.selected_single.get(q_idx).cloned().flatten();
@@ -1120,15 +1076,15 @@ pub fn render_question_banner(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div()
-                            .text_size(px(base_font_px))
+                            .text_size(px(typo.body_px))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(WarmPalette::ink())
+                            .text_color(palette.ink)
                             .child(format!("[{}] {}", spec.header, spec.question)),
                     )
-                    .child(div().flex().flex_wrap().gap_2().children(
+                    .child(div().flex().flex_wrap().gap_1p5().children(
                         spec.options.iter().enumerate().map(|(o_idx, opt)| {
                             let is_sel = if spec.multi_select {
                                 multi_sel.contains(&opt.label)
@@ -1142,6 +1098,7 @@ pub fn render_question_banner(
                             let mut btn = Button::new(ElementId::Name(
                                 format!("q-opt-{q_idx}-{o_idx}").into(),
                             ))
+                            .small()
                             .label(opt.label.clone());
                             if is_sel {
                                 btn = btn.primary();
@@ -1160,9 +1117,9 @@ pub fn render_question_banner(
                     .when(spec.options.is_empty(), |this| {
                         this.child(
                             div()
-                                .text_size(px(aux_px))
-                                .text_color(WarmPalette::ink_muted())
-                                .child("（开放式问题，可直接在下方输入框回复或点“由 Agent 自定”）"),
+                                .text_size(px(typo.meta_px))
+                                .text_color(palette.ink_muted)
+                                .child("（开放式问题，可直接在下方输入框回复或点“跳过”）"),
                         )
                     })
             }))
@@ -1170,11 +1127,12 @@ pub fn render_question_banner(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         Button::new("q-submit-ok")
                             .primary()
-                            .label("提交选择")
+                            .small()
+                            .label("提交")
                             .on_click(move |_, w, cx| {
                                 let mut answers = Vec::new();
                                 for (idx, spec) in card_snapshot.questions.iter().enumerate() {
@@ -1213,7 +1171,8 @@ pub fn render_question_banner(
                     .child(
                         Button::new("q-submit-skip")
                             .outline()
-                            .label("由 Agent 自定")
+                            .small()
+                            .label("跳过")
                             .on_click(move |_, w, cx| {
                                 on_submit(
                                     cid_skip.clone(),

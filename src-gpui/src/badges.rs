@@ -1,21 +1,52 @@
 //! DSH-style compact badges, folder Hanzi rules, plain-language stats, and
 //! clean single-line human summaries for tool calls.
 
+use chrono::{DateTime, Local, Utc};
 use codeg_lib::models::agent::AgentType;
 use gpui_kit::assets::IconName;
 use gpui_kit::{Hsla, rgb};
 
+pub fn agent_icon(agent_type: AgentType) -> IconName {
+    match agent_type {
+        AgentType::Antigravity => IconName::Sparkles,
+        AgentType::Codex | AgentType::OpenCode | AgentType::Cursor | AgentType::CommandCode => {
+            IconName::SquareTerminal
+        }
+        _ => IconName::Bot,
+    }
+}
+
+pub fn compact_relative_time(dt: DateTime<Utc>) -> String {
+    let now = Utc::now();
+    let secs = (now - dt).num_seconds().max(0);
+    if secs < 60 {
+        return "刚刚".to_string();
+    }
+    if secs < 3600 {
+        return format!("{}m", secs / 60);
+    }
+    let local_dt = dt.with_timezone(&Local);
+    let local_now = now.with_timezone(&Local);
+    if local_dt.date_naive() == local_now.date_naive() {
+        return format!("{}h", secs / 3600);
+    }
+    local_dt.format("%m/%d").to_string()
+}
+
 /// True if `c` is a CJK Unified Ideograph (common Hanzi + Extension A).
+#[allow(dead_code)]
 pub fn is_hanzi(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
 }
 
 /// True when `input` contains at least two Hanzi characters (mandatory folder alias rule).
+#[allow(dead_code)]
 pub fn contains_at_least_two_hanzi(input: &str) -> bool {
     input.chars().filter(|&c| is_hanzi(c)).count() >= 2
 }
 
 /// Extract a 2-character DSH badge from `alias` or `folder_name` (stripping `BC` prefix / `工作区` suffix).
+#[allow(dead_code)]
 pub fn folder_badge_chars(alias: Option<&str>, folder_name: &str) -> String {
     let raw = alias
         .map(str::trim)
@@ -45,6 +76,7 @@ pub fn folder_badge_chars(alias: Option<&str>, folder_name: &str) -> String {
 }
 
 /// Low-saturation DSH light-pill colors `(background, foreground)` for folder badge.
+#[allow(dead_code)]
 pub fn folder_badge_colors(color_name: &str, badge_text: &str) -> (Hsla, Hsla) {
     let key = color_name.trim().to_ascii_lowercase();
     match key.as_str() {
@@ -66,6 +98,7 @@ pub fn folder_badge_colors(color_name: &str, badge_text: &str) -> (Hsla, Hsla) {
 }
 
 /// DSH 2-letter model badge `(code, pill_bg, pill_fg)`.
+#[allow(dead_code)]
 pub fn model_badge(model: Option<&str>, agent_type: AgentType) -> (&'static str, Hsla, Hsla) {
     let raw = model.unwrap_or("").trim().to_ascii_lowercase();
 
@@ -167,7 +200,7 @@ pub fn model_badge(model: Option<&str>, agent_type: AgentType) -> (&'static str,
 
 pub fn agent_display_name(agent_type: AgentType) -> &'static str {
     match agent_type {
-        AgentType::Antigravity => "Antigravity (AGY)",
+        AgentType::Antigravity => "Antigravity",
         AgentType::ClaudeCode => "Claude Code",
         AgentType::Codex => "Codex",
         AgentType::Cursor => "Cursor",
