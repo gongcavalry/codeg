@@ -1,0 +1,20 @@
+[package]
+name = "codeg-gpui"
+version = "0.42.0"
+edition = "2024"
+
+[[bin]]
+name = "codeg-native"
+path = "src/main.rs"
+
+[dependencies]
+codeg_lib = { package = "codeg", path = "../src-tauri", default-features = false }
+gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets", "syntect"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+rfd = "0.15"
+tracing = "0.1"

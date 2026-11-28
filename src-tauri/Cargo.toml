@@ -83,8 +83,6 @@ mcp-bin = []
 browser-child = ["dep:tauri-runtime-wry", "dep:webview2-com", "dep:windows"]
 # Dev-only puppet driven by a JSON control file (see src/browser/smoke.rs).
 browser-smoke = []
-# Pure Rust native GUI (`codeg-native`), no Tauri / no WebView / no React.
-native-gui = ["dep:eframe", "dep:egui", "dep:rfd", "dep:arboard", "dep:open"]
 
 [[bin]]
 name = "codeg"
@@ -121,11 +119,6 @@ required-features = ["cli-bin"]
 name = "codeg-computer-helper"
 path = "src/bin/codeg_computer_helper.rs"
 required-features = ["computer-helper"]
-
-[[bin]]
-name = "codeg-native"
-path = "src/bin/codeg_native.rs"
-required-features = ["native-gui"]
 
 # Runs the `codeg-server` binary, so only where that is built.
 [[test]]
@@ -283,11 +276,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry", "std"] }
 tracing-appender = "0.2"
 jsonc-parser = { version = "0.34.0", features = ["cst", "serde"] }
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"], optional = true }
-egui = { version = "0.31", optional = true }
-rfd = { version = "0.15", optional = true }
-arboard = { version = "3.4", optional = true }
-open = { version = "5", optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-window-state = { version = "2", optional = true }

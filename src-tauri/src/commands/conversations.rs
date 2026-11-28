@@ -30,16 +30,16 @@ use crate::web::event_bridge::{
 };
 
 #[derive(Default)]
-pub(crate) struct ListAllConversationsOptions {
-    pub(crate) folder_ids: Option<Vec<i32>>,
-    pub(crate) agent_type: Option<AgentType>,
-    pub(crate) search: Option<String>,
-    pub(crate) sort_by: Option<String>,
-    pub(crate) status: Option<String>,
-    pub(crate) include_children: bool,
+pub struct ListAllConversationsOptions {
+    pub folder_ids: Option<Vec<i32>>,
+    pub agent_type: Option<AgentType>,
+    pub search: Option<String>,
+    pub sort_by: Option<String>,
+    pub status: Option<String>,
+    pub include_children: bool,
 }
 
-pub(crate) async fn list_all_conversations_core(
+pub async fn list_all_conversations_core(
     conn: &sea_orm::DatabaseConnection,
     emitter: &EventEmitter,
     chat_channel_manager: &crate::chat_channel::manager::ChatChannelManager,

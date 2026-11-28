@@ -658,7 +658,7 @@ fn system_agent_is_user_managed(name: &str, install_url: &str) -> AcpError {
 /// For NPX agents: checks the command is spawnable in this process environment.
 /// For Binary agents: checks platform support and that the binary is
 /// already cached locally.
-pub(crate) async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpError> {
+pub async fn verify_agent_installed(agent_type: AgentType) -> Result<(), AcpError> {
     let meta = registry::get_agent_meta(agent_type);
     match meta.distribution {
         registry::AgentDistribution::Npx { cmd, .. } => {
@@ -11836,7 +11836,7 @@ pub async fn acp_preflight(
 /// Diverging any of these from the others reintroduces the
 /// "[UI shows options] != [delegation gets options]" inconsistency that
 /// the multi-agent settings panel was designed to prevent.
-pub(crate) async fn build_session_runtime_env(
+pub async fn build_session_runtime_env(
     db: &AppDatabase,
     agent_type: AgentType,
     session_id: Option<&str>,
@@ -12412,7 +12412,7 @@ pub async fn acp_get_session_snapshot_by_conversation(
 /// connection by `external_id` and the frontend would mis-tag it as a locally
 /// owned connection, tearing it down (killing the real owner's agent) on tab
 /// close. Discovering it here lets the second client attach as a viewer.
-pub(crate) async fn acp_find_connection_for_conversation_core(
+pub async fn acp_find_connection_for_conversation_core(
     manager: &ConnectionManager,
     conversation_id: i32,
     session_id: Option<&str>,
@@ -12578,7 +12578,7 @@ pub async fn acp_get_agent_status(
     acp_get_agent_status_core(agent_type, &db).await
 }
 
-pub(crate) async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>, AcpError> {
+pub async fn acp_list_agents_core(db: &AppDatabase) -> Result<Vec<AcpAgentInfo>, AcpError> {
     let platform = registry::current_platform();
     let agent_types = registry::all_acp_agents();
 

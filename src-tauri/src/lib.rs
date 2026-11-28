@@ -48,8 +48,6 @@ pub mod intern;
 pub mod keyring_store;
 pub mod logging;
 pub mod models;
-#[cfg(feature = "native-gui")]
-pub mod native_ui;
 mod network;
 pub mod office_watch;
 pub mod parsers;

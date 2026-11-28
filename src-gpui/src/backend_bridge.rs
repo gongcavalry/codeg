@@ -1,28 +1,22 @@
-//! Asynchronous bridge connecting `egui` UI with the Rust core backend (`AppState`).
-//!
-//! All SQLite queries, transcript parsing, ACP process spawning, and event bus
-//! subscriptions run on a dedicated multi-threaded Tokio runtime. The GUI thread
-//! only sends `UiCommand` messages and drains `UiUpdate` notifications cleanly,
-//! guaranteeing zero disk/network blocking on the render loop.
+//! Asynchronous Tokio bridge running the Codeg Rust core engine (`AppState`),
+//! pushing updates to GPUI's foreground event loop via `tokio::sync::mpsc`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
-use tokio::sync::{broadcast, mpsc as tokio_mpsc};
-
-use crate::acp::question::{QuestionAnswer, QuestionSpec};
-use crate::acp::session_state::LiveSessionSnapshot;
-use crate::acp::types::{
+use codeg_lib::acp::question::{QuestionAnswer, QuestionSpec};
+use codeg_lib::acp::session_state::LiveSessionSnapshot;
+use codeg_lib::acp::types::{
     AcpAgentInfo, EventEnvelope, PermissionOptionInfo, PromptInputBlock, SessionConfigOptionInfo,
     SessionModeStateInfo,
 };
-use crate::app_state::AppState;
-use crate::commands::acp::{
+use codeg_lib::app_state::AppState;
+use codeg_lib::commands::acp::{
     acp_find_connection_for_conversation_core, acp_list_agents_core, build_session_runtime_env,
     verify_agent_installed,
 };
-use crate::commands::conversations::{
+use codeg_lib::commands::conversations::{
     create_conversation_core, delete_conversation_with_cleanup_core,
     get_folder_conversation_with_live_core, import_local_conversations_core,
     import_selected_sessions_core, list_all_conversations_core, scan_importable_sessions_core,
@@ -30,23 +24,23 @@ use crate::commands::conversations::{
     update_conversation_pinned_core, update_conversation_starred_core,
     update_conversation_status_core, update_conversation_title_core, ListAllConversationsOptions,
 };
-use crate::commands::folders::{
+use codeg_lib::commands::folders::{
     list_all_folder_details_core, list_open_folder_details_core, open_folder_core,
     update_folder_alias_core, update_folder_default_agent_core,
 };
-use crate::models::agent::AgentType;
-use crate::models::conversation::{
+use codeg_lib::models::agent::AgentType;
+use codeg_lib::models::conversation::{
     DbConversationDetail, DbConversationSummary, ScanSessionStatus, SelectedSessionKey,
 };
-use crate::models::folder::FolderDetail;
-use crate::web::event_bridge::{
+use codeg_lib::models::folder::FolderDetail;
+use codeg_lib::web::event_bridge::{
     EventEmitter, WebEventBroadcaster, CONVERSATIONS_BULK_CHANGED_EVENT, CONVERSATION_CHANGED_EVENT,
     FOLDER_CHANGED_EVENT,
 };
+use tokio::sync::{broadcast, mpsc as tokio_mpsc};
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
-    RefreshAll,
     ImportOpenFoldersAndScan,
     OpenConversation {
         conversation_id: i32,
@@ -61,14 +55,6 @@ pub enum UiCommand {
         path: String,
         alias: String,
         default_agent: Option<AgentType>,
-    },
-    EnsureConnected {
-        conversation_id: Option<i32>,
-        folder_id: i32,
-        agent_type: AgentType,
-        working_dir: String,
-        external_session_id: Option<String>,
-        preferred_model: Option<String>,
     },
     SendPrompt {
         conversation_id: Option<i32>,
@@ -130,7 +116,6 @@ pub enum UiCommand {
 #[derive(Debug)]
 pub enum UiUpdate {
     InitialReady {
-        data_dir: PathBuf,
         folders: Vec<FolderDetail>,
         conversations: Vec<DbConversationSummary>,
         agents: Vec<AcpAgentInfo>,
@@ -166,62 +151,49 @@ pub enum UiUpdate {
         updated: u32,
         created_folders: u32,
     },
-    ToastInfo(String),
     ToastError(String),
 }
 
 pub struct BackendBridge {
     cmd_tx: tokio_mpsc::UnboundedSender<UiCommand>,
-    update_rx: mpsc::Receiver<UiUpdate>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl BackendBridge {
-    pub fn start(ctx: egui::Context, data_dir: PathBuf) -> Result<Self, String> {
+    pub fn start(data_dir: PathBuf) -> Result<(Self, tokio_mpsc::UnboundedReceiver<UiUpdate>), String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .thread_name("codeg-native-rt")
+            .thread_name("codeg-gpui-rt")
             .build()
             .map_err(|e| format!("无法初始化 Tokio 运行时: {e}"))?;
 
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<UiCommand>();
-        let (update_tx, update_rx) = mpsc::sync_channel::<UiUpdate>(2048);
-
-        let notify_ctx = ctx.clone();
-        let emit_update = move |tx: &mpsc::SyncSender<UiUpdate>, msg: UiUpdate| {
-            let _ = tx.try_send(msg);
-            notify_ctx.request_repaint();
-        };
+        let (update_tx, update_rx) = tokio_mpsc::unbounded_channel::<UiUpdate>();
 
         let tx_for_boot = update_tx.clone();
-        let ctx_for_boot = ctx.clone();
-
         runtime.spawn(async move {
             let state = match boot_core_state(data_dir.clone()).await {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = tx_for_boot.try_send(UiUpdate::ToastError(format!(
-                        "核心引擎初始化失败: {err}"
-                    )));
-                    ctx_for_boot.request_repaint();
+                    let _ = tx_for_boot.send(UiUpdate::ToastError(format!("核心引擎初始化失败: {err}")));
                     return;
                 }
             };
 
-            // Forward ACP InternalEventBus envelopes to UI.
+            // Forward typed ACP InternalEventBus envelopes
             {
                 let mut acp_rx = state.acp_event_bus.subscribe();
                 let tx = tx_for_boot.clone();
-                let ctx_rep = ctx_for_boot.clone();
                 tokio::spawn(async move {
                     loop {
                         match acp_rx.recv().await {
                             Ok(env) => {
-                                let _ = tx.try_send(UiUpdate::AcpEnvelope(env));
-                                ctx_rep.request_repaint();
+                                if tx.send(UiUpdate::AcpEnvelope(env)).is_err() {
+                                    break;
+                                }
                             }
                             Err(broadcast::error::RecvError::Lagged(n)) => {
-                                tracing::warn!("[native_ui] ACP event stream lagged {n} events");
+                                tracing::warn!("[gpui] ACP event bus lagged {n} envelopes");
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
@@ -229,12 +201,11 @@ impl BackendBridge {
                 });
             }
 
-            // Forward sidebar change events from WebEventBroadcaster.
+            // Forward sidebar change events
             {
                 let mut web_rx = state.event_broadcaster.subscribe();
                 let st = state.clone();
                 let tx = tx_for_boot.clone();
-                let ctx_rep = ctx_for_boot.clone();
                 tokio::spawn(async move {
                     loop {
                         match web_rx.recv().await {
@@ -245,22 +216,25 @@ impl BackendBridge {
                                         | FOLDER_CHANGED_EVENT
                                         | CONVERSATIONS_BULK_CHANGED_EVENT
                                 ) {
-                                    if let Ok((folders, convs)) = load_sidebar_bundle(&st).await {
-                                        let _ = tx.try_send(UiUpdate::SidebarRefreshed {
-                                            folders,
-                                            conversations: convs,
-                                        });
-                                        ctx_rep.request_repaint();
+                                    if let Ok((folders, conversations)) = load_sidebar_bundle(&st).await {
+                                        if tx
+                                            .send(UiUpdate::SidebarRefreshed {
+                                                folders,
+                                                conversations,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                if let Ok((folders, convs)) = load_sidebar_bundle(&st).await {
-                                    let _ = tx.try_send(UiUpdate::SidebarRefreshed {
+                                if let Ok((folders, conversations)) = load_sidebar_bundle(&st).await {
+                                    let _ = tx.send(UiUpdate::SidebarRefreshed {
                                         folders,
-                                        conversations: convs,
+                                        conversations,
                                     });
-                                    ctx_rep.request_repaint();
                                 }
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -269,89 +243,73 @@ impl BackendBridge {
                 });
             }
 
-            // Initial load
             match (load_sidebar_bundle(&state).await, acp_list_agents_core(&state.db).await) {
                 (Ok((folders, conversations)), Ok(agents)) => {
-                    let _ = tx_for_boot.try_send(UiUpdate::InitialReady {
-                        data_dir: state.data_dir.clone(),
+                    let _ = tx_for_boot.send(UiUpdate::InitialReady {
                         folders,
                         conversations,
                         agents,
                     });
-                    ctx_for_boot.request_repaint();
                 }
                 (Err(e), _) => {
-                    let _ = tx_for_boot
-                        .try_send(UiUpdate::ToastError(format!("读取本地会话列表失败: {e}")));
-                    ctx_for_boot.request_repaint();
+                    let _ = tx_for_boot.send(UiUpdate::ToastError(format!("读取本地会话列表失败: {e}")));
                 }
                 (_, Err(e)) => {
-                    let _ = tx_for_boot
-                        .try_send(UiUpdate::ToastError(format!("读取 Agent 列表失败: {e}")));
-                    ctx_for_boot.request_repaint();
+                    let _ = tx_for_boot.send(UiUpdate::ToastError(format!("读取 Agent 列表失败: {e}")));
                 }
             }
 
-            // Command dispatch loop
             while let Some(cmd) = cmd_rx.recv().await {
                 let st = state.clone();
                 let tx = update_tx.clone();
-                let emit = emit_update.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_command(&st, &tx, &emit, cmd).await {
-                        emit(&tx, UiUpdate::ToastError(err));
+                    if let Err(err) = handle_command(&st, &tx, cmd).await {
+                        let _ = tx.send(UiUpdate::ToastError(err));
                     }
                 });
             }
         });
 
-        Ok(Self {
-            cmd_tx,
+        Ok((
+            Self {
+                cmd_tx,
+                _runtime: runtime,
+            },
             update_rx,
-            _runtime: runtime,
-        })
+        ))
     }
 
     pub fn send(&self, cmd: UiCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
-
-    pub fn drain_updates(&self) -> Vec<UiUpdate> {
-        let mut out = Vec::new();
-        while let Ok(u) = self.update_rx.try_recv() {
-            out.push(u);
-        }
-        out
-    }
 }
 
 async fn boot_core_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
-    std::env::set_var("CODEG_DATA_DIR", &data_dir);
 
     let app_version = env!("CARGO_PKG_VERSION");
-    let db = crate::db::init_database(&data_dir, app_version)
+    let db = codeg_lib::db::init_database(&data_dir, app_version)
         .await
         .map_err(|e| e.to_string())?;
-    crate::logging::init::apply_persisted_level(&db.conn).await;
-    crate::init_proxy_from_db(&db.conn).await;
+    codeg_lib::logging::init::apply_persisted_level(&db.conn).await;
+    codeg_lib::init_proxy_from_db(&db.conn).await;
 
     let broadcaster = Arc::new(WebEventBroadcaster::new());
-    let event_bus_metrics = Arc::new(crate::acp::EventBusMetrics::default());
-    let acp_event_bus = Arc::new(crate::acp::InternalEventBus::new(event_bus_metrics));
+    let event_bus_metrics = Arc::new(codeg_lib::acp::EventBusMetrics::default());
+    let acp_event_bus = Arc::new(codeg_lib::acp::InternalEventBus::new(event_bus_metrics));
     let emitter = EventEmitter::web_only(broadcaster.clone(), acp_event_bus.clone());
 
-    let pet_state_handle = crate::pet_state_mapper::new_pet_state_handle();
-    let connection_manager = crate::app_state::default_connection_manager();
-    let cli_runs = crate::cli_run::CliRunService::new(
+    let pet_state_handle = codeg_lib::pet_state_mapper::new_pet_state_handle();
+    let connection_manager = codeg_lib::app_state::default_connection_manager();
+    let cli_runs = codeg_lib::cli_run::CliRunService::new(
         &db,
         &connection_manager,
         emitter.clone(),
         acp_event_bus.clone(),
         data_dir.clone(),
-        crate::cli_run::wire::RuntimeKind::Desktop,
+        codeg_lib::cli_run::wire::RuntimeKind::Desktop,
     );
-    let cli_access = crate::cli_run::CliAccess::new(cli_runs.clone(), data_dir.clone());
+    let cli_access = codeg_lib::cli_run::CliAccess::new(cli_runs.clone(), data_dir.clone());
     let (
         delegation_broker,
         delegation_tokens,
@@ -362,7 +320,7 @@ async fn boot_core_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
         chat_authoring_config,
         browser_tools_config,
         computer_tools_config,
-    ) = crate::app_state::build_delegation_stack(
+    ) = codeg_lib::app_state::build_delegation_stack(
         &connection_manager,
         db.conn.clone(),
         data_dir.clone(),
@@ -371,14 +329,16 @@ async fn boot_core_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
     let state = Arc::new(AppState {
         db,
         connection_manager,
-        terminal_manager: crate::app_state::default_terminal_manager(),
+        terminal_manager: codeg_lib::app_state::default_terminal_manager(),
         event_broadcaster: broadcaster,
         acp_event_bus,
         emitter,
         data_dir,
-        web_server_state: crate::web::WebServerState::new(),
-        chat_channel_manager: crate::app_state::default_chat_channel_manager(),
-        workspace_transfer: Arc::new(crate::workspace_transfer::WorkspaceTransferManager::new_from_env()),
+        web_server_state: codeg_lib::web::WebServerState::new(),
+        chat_channel_manager: codeg_lib::app_state::default_chat_channel_manager(),
+        workspace_transfer: Arc::new(
+            codeg_lib::workspace_transfer::WorkspaceTransferManager::new_from_env(),
+        ),
         pet_state: pet_state_handle,
         delegation_broker: delegation_broker.clone(),
         delegation_tokens: delegation_tokens.clone(),
@@ -390,8 +350,8 @@ async fn boot_core_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
         browser_tools_config,
         computer_tools_config,
         computer_service: std::sync::OnceLock::new(),
-        system_op_lock: crate::app_state::default_system_op_lock(),
-        update_state: crate::app_state::default_update_state(),
+        system_op_lock: codeg_lib::app_state::default_system_op_lock(),
+        update_state: codeg_lib::app_state::default_update_state(),
         cli_runs,
         cli_access,
     });
@@ -399,91 +359,98 @@ async fn boot_core_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
         .connection_manager
         .install_chat_channel(state.chat_channel_manager.clone_ref());
 
-    crate::commands::delegation::apply_persisted_config(&state.db.conn, &delegation_broker).await;
-    crate::commands::feedback::apply_persisted_feedback_config(&state.db.conn, &feedback_config)
+    codeg_lib::commands::delegation::apply_persisted_config(&state.db.conn, &delegation_broker)
         .await;
-    crate::commands::question::apply_persisted_question_config(&state.db.conn, &question_config)
-        .await;
-    crate::commands::session_info::apply_persisted_session_info_config(
+    codeg_lib::commands::feedback::apply_persisted_feedback_config(
+        &state.db.conn,
+        &feedback_config,
+    )
+    .await;
+    codeg_lib::commands::question::apply_persisted_question_config(
+        &state.db.conn,
+        &question_config,
+    )
+    .await;
+    codeg_lib::commands::session_info::apply_persisted_session_info_config(
         &state.db.conn,
         &session_info_config,
     )
     .await;
-    crate::commands::chat_authoring::apply_persisted_chat_authoring_config(
+    codeg_lib::commands::chat_authoring::apply_persisted_chat_authoring_config(
         &state.db.conn,
         &chat_authoring_config,
     )
     .await;
 
     let terminal_shell_config = state.connection_manager.terminal_shell_config();
-    crate::commands::system_settings::apply_persisted_terminal_settings(
+    codeg_lib::commands::system_settings::apply_persisted_terminal_settings(
         &state.db.conn,
         &terminal_shell_config,
     )
     .await;
 
     {
-        let listener = crate::acp::delegation::listener::DelegationListener::new(
+        let listener = codeg_lib::acp::delegation::listener::DelegationListener::new(
             delegation_broker.clone(),
             delegation_tokens,
-            Arc::new(crate::acp::manager::ConnectionManagerParentLookup {
+            Arc::new(codeg_lib::acp::manager::ConnectionManagerParentLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
-            Arc::new(crate::acp::manager::ConnectionManagerFeedbackLookup {
+            Arc::new(codeg_lib::acp::manager::ConnectionManagerFeedbackLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
-            Arc::new(crate::acp::manager::ConnectionManagerQuestionLookup {
+            Arc::new(codeg_lib::acp::manager::ConnectionManagerQuestionLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
-            Arc::new(crate::commands::session_info::DbSessionInfoLookup::new(
-                Arc::new(crate::db::AppDatabase {
+            Arc::new(codeg_lib::commands::session_info::DbSessionInfoLookup::new(
+                Arc::new(codeg_lib::db::AppDatabase {
                     conn: state.db.conn.clone(),
                 }),
             )),
-            Arc::new(crate::work_task::EngineWorkTaskTools),
-            Arc::new(crate::commands::chat_authoring::DbChatAuthoring::new(
-                Arc::new(crate::db::AppDatabase {
+            Arc::new(codeg_lib::work_task::EngineWorkTaskTools),
+            Arc::new(codeg_lib::commands::chat_authoring::DbChatAuthoring::new(
+                Arc::new(codeg_lib::db::AppDatabase {
                     conn: state.db.conn.clone(),
                 }),
                 state.emitter.clone(),
                 chat_authoring_config,
             )),
-            Arc::new(crate::acp::browser_tools::NoBrowserTabs),
-            Arc::new(crate::acp::computer_tools::NoComputerDesktop),
-            Arc::new(crate::acp::result_tool::ConnectionManagerResultLookup {
+            Arc::new(codeg_lib::acp::browser_tools::NoBrowserTabs),
+            Arc::new(codeg_lib::acp::computer_tools::NoComputerDesktop),
+            Arc::new(codeg_lib::acp::result_tool::ConnectionManagerResultLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
         );
-        let service = crate::acp::delegation::service::DelegationService::new(
+        let service = codeg_lib::acp::delegation::service::DelegationService::new(
             listener,
             delegation_socket_path,
         );
-        crate::acp::delegation::service::install(service.clone());
+        codeg_lib::acp::delegation::service::install(service.clone());
         tokio::spawn(async move {
             if let Err(e) = service.start().await {
-                tracing::error!("[native_ui] delegation listener failed: {e}");
+                tracing::error!("[gpui] delegation listener failed: {e}");
             }
         });
     }
 
-    tokio::spawn(crate::lifecycle_subscriber_task(
+    tokio::spawn(codeg_lib::lifecycle_subscriber_task(
         state.db.conn.clone(),
         state.connection_manager.clone_ref(),
         state.acp_event_bus.clone(),
         Some(state.delegation_broker.clone()),
     ));
 
-    if let Some(idle_timeout) = crate::idle_timeout_from_env() {
-        tokio::spawn(crate::idle_sweep_task(
+    if let Some(idle_timeout) = codeg_lib::idle_timeout_from_env() {
+        tokio::spawn(codeg_lib::idle_sweep_task(
             state.connection_manager.clone_ref(),
             idle_timeout,
-            std::time::Duration::from_secs(crate::SWEEP_INTERVAL_SECS),
+            std::time::Duration::from_secs(codeg_lib::SWEEP_INTERVAL_SECS),
         ));
     }
-    tokio::spawn(crate::scratch_sweep_task());
+    tokio::spawn(codeg_lib::scratch_sweep_task());
 
-    if let Some(engine) = crate::automation::build_engine(
-        crate::db::AppDatabase {
+    if let Some(engine) = codeg_lib::automation::build_engine(
+        codeg_lib::db::AppDatabase {
             conn: state.db.conn.clone(),
         },
         state.connection_manager.clone_ref(),
@@ -491,7 +458,7 @@ async fn boot_core_state(data_dir: PathBuf) -> Result<Arc<AppState>, String> {
         state.acp_event_bus.clone(),
         state.data_dir.clone(),
     ) {
-        tokio::spawn(crate::automation::run_automation_engine(engine));
+        tokio::spawn(codeg_lib::automation::run_automation_engine(engine));
     }
 
     Ok(state)
@@ -552,7 +519,7 @@ async fn connect_agent_internal(
             Some(working_dir),
             external_session_id,
             runtime_env,
-            "native-main".to_string(),
+            "gpui-main".to_string(),
             state.emitter.clone(),
             None,
             preferred_config,
@@ -568,26 +535,12 @@ async fn connect_agent_internal(
     Ok((conn_id, snapshot))
 }
 
-async fn handle_command<F>(
+async fn handle_command(
     state: &AppState,
-    tx: &mpsc::SyncSender<UiUpdate>,
-    emit: &F,
+    tx: &tokio_mpsc::UnboundedSender<UiUpdate>,
     cmd: UiCommand,
-) -> Result<(), String>
-where
-    F: Fn(&mpsc::SyncSender<UiUpdate>, UiUpdate),
-{
+) -> Result<(), String> {
     match cmd {
-        UiCommand::RefreshAll => {
-            let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
-        }
         UiCommand::ImportOpenFoldersAndScan => {
             let open_folders = list_open_folder_details_core(&state.db)
                 .await
@@ -641,21 +594,15 @@ where
             }
 
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
-            emit(
-                tx,
-                UiUpdate::ImportSummary {
-                    imported: total_imported,
-                    updated: total_updated,
-                    created_folders,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
+            let _ = tx.send(UiUpdate::ImportSummary {
+                imported: total_imported,
+                updated: total_updated,
+                created_folders,
+            });
         }
         UiCommand::OpenConversation {
             conversation_id,
@@ -681,13 +628,10 @@ where
                 .await;
                 detail.summary.status = "completed".to_string();
                 let (folders, conversations) = load_sidebar_bundle(state).await?;
-                emit(
-                    tx,
-                    UiUpdate::SidebarRefreshed {
-                        folders,
-                        conversations,
-                    },
-                );
+                let _ = tx.send(UiUpdate::SidebarRefreshed {
+                    folders,
+                    conversations,
+                });
             }
 
             let live = acp_find_connection_for_conversation_core(
@@ -701,7 +645,9 @@ where
             .flatten();
 
             let (conn_id, snapshot) = if let Some(info) = live {
-                let snap = if let Some(st) = state.connection_manager.get_state(&info.connection_id).await {
+                let snap = if let Some(st) =
+                    state.connection_manager.get_state(&info.connection_id).await
+                {
                     Some(Box::new(st.read().await.to_snapshot()))
                 } else {
                     None
@@ -711,14 +657,11 @@ where
                 (None, None)
             };
 
-            emit(
-                tx,
-                UiUpdate::ConversationLoaded {
-                    detail: Box::new(detail),
-                    live_connection_id: conn_id,
-                    snapshot,
-                },
-            );
+            let _ = tx.send(UiUpdate::ConversationLoaded {
+                detail: Box::new(detail),
+                live_connection_id: conn_id,
+                snapshot,
+            });
         }
         UiCommand::CreateConversation {
             folder_id,
@@ -729,21 +672,15 @@ where
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
-            emit(
-                tx,
-                UiUpdate::ConversationCreated {
-                    conversation_id: conv_id,
-                    folder_id,
-                    agent_type,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
+            let _ = tx.send(UiUpdate::ConversationCreated {
+                conversation_id: conv_id,
+                folder_id,
+                agent_type,
+            });
         }
         UiCommand::OpenFolderWithAlias {
             path,
@@ -773,47 +710,14 @@ where
             .map(|r| r.imported)
             .unwrap_or(0);
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
-            emit(
-                tx,
-                UiUpdate::FolderOpened {
-                    folder,
-                    imported_count,
-                },
-            );
-        }
-        UiCommand::EnsureConnected {
-            conversation_id,
-            folder_id,
-            agent_type,
-            working_dir,
-            external_session_id,
-            preferred_model,
-        } => {
-            let (conn_id, snapshot) = connect_agent_internal(
-                state,
-                agent_type,
-                working_dir,
-                external_session_id,
-                preferred_model,
-            )
-            .await?;
-            emit(
-                tx,
-                UiUpdate::ConnectionEstablished {
-                    conversation_id,
-                    folder_id,
-                    agent_type,
-                    connection_id: conn_id,
-                    snapshot: snapshot.map(Box::new),
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
+            let _ = tx.send(UiUpdate::FolderOpened {
+                folder,
+                imported_count,
+            });
         }
         UiCommand::SendPrompt {
             conversation_id,
@@ -837,16 +741,13 @@ where
                         preferred_model,
                     )
                     .await?;
-                    emit(
-                        tx,
-                        UiUpdate::ConnectionEstablished {
-                            conversation_id,
-                            folder_id,
-                            agent_type,
-                            connection_id: id.clone(),
-                            snapshot: snapshot.map(Box::new),
-                        },
-                    );
+                    let _ = tx.send(UiUpdate::ConnectionEstablished {
+                        conversation_id,
+                        folder_id,
+                        agent_type,
+                        connection_id: id.clone(),
+                        snapshot: snapshot.map(Box::new),
+                    });
                     id
                 }
             };
@@ -923,13 +824,10 @@ where
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
         }
         UiCommand::ToggleStar {
             conversation_id,
@@ -939,13 +837,10 @@ where
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
         }
         UiCommand::ToggleHidden {
             conversation_id,
@@ -955,13 +850,10 @@ where
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
         }
         UiCommand::RenameConversation {
             conversation_id,
@@ -977,13 +869,10 @@ where
             )
             .await;
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
         }
         UiCommand::MarkCompleted { conversation_id } => {
             update_conversation_status_core(
@@ -994,40 +883,32 @@ where
             .await
             .map_err(|e| format!("{e:?}"))?;
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
         }
         UiCommand::DeleteConversation { conversation_id } => {
             delete_conversation_with_cleanup_core(&state.emitter, &state.db.conn, conversation_id)
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             let (folders, conversations) = load_sidebar_bundle(state).await?;
-            emit(
-                tx,
-                UiUpdate::SidebarRefreshed {
-                    folders,
-                    conversations,
-                },
-            );
+            let _ = tx.send(UiUpdate::SidebarRefreshed {
+                folders,
+                conversations,
+            });
         }
     }
     Ok(())
 }
 
-/// Helper to locate the model config option in live `SessionConfigOptionInfo`.
 pub fn extract_model_option(
     options: &[SessionConfigOptionInfo],
 ) -> Option<(String, String, Vec<(String, String)>)> {
     let opt = options.iter().find(|o| {
-        o.category.as_deref() == Some("model")
-            || o.id.eq_ignore_ascii_case("model")
+        o.category.as_deref() == Some("model") || o.id.eq_ignore_ascii_case("model")
     })?;
-    let crate::acp::types::SessionConfigKindInfo::Select(sel) = &opt.kind else {
+    let codeg_lib::acp::types::SessionConfigKindInfo::Select(sel) = &opt.kind else {
         return None;
     };
     let mut items: Vec<(String, String)> = sel
@@ -1045,7 +926,6 @@ pub fn extract_model_option(
     Some((opt.id.clone(), sel.current_value.clone(), items))
 }
 
-/// Format mode list cleanly.
 pub fn extract_mode_options(modes: &SessionModeStateInfo) -> (&str, Vec<(String, String)>) {
     let list = modes
         .available_modes
@@ -1072,7 +952,6 @@ pub struct PendingQuestionCard {
     pub questions: Vec<QuestionSpec>,
     pub selected_single: Vec<Option<String>>,
     pub selected_multi: Vec<HashSet<String>>,
-    pub free_text: Vec<String>,
 }
 
 impl PendingQuestionCard {
@@ -1084,7 +963,6 @@ impl PendingQuestionCard {
             questions,
             selected_single: vec![None; len],
             selected_multi: vec![HashSet::new(); len],
-            free_text: vec![String::new(); len],
         }
     }
 }

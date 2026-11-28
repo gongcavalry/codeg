@@ -1,18 +1,17 @@
 > **这是 [spacering-net/codeg](https://github.com/spacering-net/codeg) 的纯 Rust 原生桌面分支（`bc-rust-native`，基于 `bc` 分支重构）。**
 >
-> ### `bc-rust-native` 纯 Rust 原生版核心改造（2026-11-28）
+> ### `bc-rust-native` 纯 Rust 原生版核心改造（2026-11-28 · GPUI 引擎版）
 >
-> - **彻底移除 Tauri + WebView + Next.js/React 前端**：新增 `native-gui` 特性（`eframe` / `egui` + `glow`）及独立二进制 `codeg-native`（`src-tauri/src/native_ui/` + `src-tauri/src/bin/codeg_native.rs`），完全消除网页 DOM 重排卡顿与 `WebKit.framework` 依赖（`otool -L` 零 WebKit 链接，运行时 0 个 `WebKit` 辅助进程，`.app` 包体从 300MB+ 降至 53MB）。
-> - **视口虚拟滚动引擎**：`native_ui/message_list.rs` 将历史与流式消息扁平化为 `Vec<FlatItem>` 并缓存高度，仅布局和绘制视口 ± 450px 缓冲区内的可见条目，**保持全量“始终展开思考过程与工具调用卡片”不折叠**而不掉帧。
+> - **彻底移除 Tauri + WebView + Next.js/React 前端**：新建独立纯 Rust GPUI 桌面包 `src-gpui/`（采用 Zed 同款 `gpui-kit 0.11`：macOS Metal GPU 硬件加速 + Apple CoreText 原生苹方 `PingFang SC` / `Menlo` 字体 + `TextView::markdown` 富文本与 Syntect 代码高亮 + Lucide 矢量图标 + 原生 `NSTextInputClient` 中文输入法），完全消除网页 DOM 重排卡顿与 `WebKit.framework` 依赖（`otool -L` 零 WebKit 链接，运行时 0 个 `WebKit` 辅助进程，`.app` 包体 75MB，驻留 RSS 约 124–149MB）。
+> - **块级虚拟滚动引擎**：`src-gpui/src/feed.rs` 采用 `MessageScroller`（底层 `gpui::ListState` 可变高度虚拟滚动），将相邻工具调用与输出自动配对并提炼单行人类可读摘要，**保持全量“始终展开思考过程与工具调用卡片”不折叠**，仅布局绘制视口内条目。
 > - **根治 Cursor 4,000-blob 磁盘扫描瓶颈**：移除 `parsers/cursor.rs` 的 `fingerprint_model_from_root` 全盘扫描，改为读取 `lastUsedModel` 并沿 `latestRootBlobId` 逆向仅查最近 Assistant JSON 消息，同时支持 TurnComplete 内存态 `config_options` 模型回写与 WAL mtime 负缓存。
 > - **一等公民接入 Google Antigravity (`agy`)**：`acp/registry.rs` 与 `acp/connection.rs` 自动识别本机 `agy` CLI 并经 `agy acp` 原生 stdio 建连（保留现有登录态，支持完整 27 模型选择）；`parsers/antigravity.rs` 扩展只读解析 `~/.gemini/antigravity` 与 `~/.gemini/antigravity-cli` 双目录的 `conversation_summaries.db` 与 `transcript.jsonl`。
-> - **暖米黄护眼大字主题与 `bc` 15 项交互定制**：`#f3ede0` / `#faf6ec` 纸底配 `#2a2620` 深炭灰、默认 `19px` 大字（支持 `Cmd+=/-/0` 缩放）、macOS PingFang/STHeiti 中文字体、IME 中文输入法防误提交、`最近对话`/`按目录`切换、置顶/关注 `★`/从最近隐藏、2 字母模型短码与 2 汉字目录徽章、底部居中 `↑`/`↓`/`⤓` 提问导轨与白话统计。
+> - **暖米黄护眼大字主题与 `bc` 15 项交互定制**：`#f5efe2` 宣纸画布 / `#ebe3d3` 侧栏 / `#faf6ec` 卡片 / `#efe3ce` 用户气泡配 `#2a2620` 深炭灰文字、默认 `19px` 大字（支持 `Cmd+=/-/0` 缩放）、`最近对话`/`按目录`切换、置顶/关注 `★`/从最近隐藏、2 字母模型短码与 2 汉字目录徽章、底部居中 `↑`/`↓`/`⤓` 提问导轨与白话统计。
 >
-> #### 编译纯 Rust 原生桌面端（不依赖 Node / pnpm / Tauri）
+> #### 编译纯 Rust GPUI 原生桌面端（不依赖 Node / pnpm / Tauri）
 > ```sh
-> cd src-tauri
-> RUSTUP_TOOLCHAIN=1.99.0 cargo build --release --no-default-features --features native-gui --bin codeg-native
-> RUSTUP_TOOLCHAIN=1.99.0 cargo build --release --no-default-features --features "cli-bin,mcp-bin" --bin codeg-cli --bin codeg-mcp
+> CARGO_TARGET_DIR=$(pwd)/src-tauri/target RUSTUP_TOOLCHAIN=1.99.0 cargo build --manifest-path src-gpui/Cargo.toml --release --bin codeg-native
+> RUSTUP_TOOLCHAIN=1.99.0 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features "cli-bin,mcp-bin" --bin codeg-cli --bin codeg-mcp
 > ```
 >
 > ---
