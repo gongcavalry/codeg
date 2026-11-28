@@ -38,7 +38,7 @@ use crate::feed::{
 };
 use crate::sidebar::{SidebarAction, SidebarMode, SidebarModel, render_sidebar};
 use crate::theme::{
-    AppearanceMode, UiPalette, UiPreferences, UiTypography, apply_theme,
+    AppearanceMode, UiPalette, UiPreferences, UiTypography, apply_theme, render_segmented_pill,
 };
 
 actions!(codeg_ws, [ZoomIn, ZoomOut, ZoomReset, QuitApp]);
@@ -1049,9 +1049,9 @@ impl Render for CodegWorkspace {
                                 )
                                 .child(
                                     Button::new("hdr-rename-save")
-                                        .primary()
+                                        .ghost()
                                         .compact()
-                                        .label("保存")
+                                        .icon(IconName::Check)
                                         .on_click(move |_, w, cx| {
                                             ws.update(cx, |this, cx| {
                                                 this.commit_header_rename(w, cx)
@@ -1105,7 +1105,7 @@ impl Render for CodegWorkspace {
                                         .text_color(if is_err {
                                             palette.error
                                         } else {
-                                            palette.primary
+                                            palette.ink_secondary
                                         })
                                         .child(format!("· {msg}")),
                                 )
@@ -1122,7 +1122,7 @@ impl Render for CodegWorkspace {
                                 })
                             }),
                     )
-                    // Right: [浅色 | 深色 | 护眼大字] mode pill + A- / A+ + New chat
+                    // Right: [浅色 | 深色 | 护眼大字] neutral segmented pill + A- / A+ + icon New chat
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1132,36 +1132,39 @@ impl Render for CodegWorkspace {
                             .child(
                                 div()
                                     .rounded_lg()
-                                    .bg(palette.muted)
+                                    .bg(palette.seg_bg)
                                     .p(px(2.))
                                     .flex()
                                     .items_center()
                                     .gap_0p5()
-                                    .children([
-                                        AppearanceMode::Light,
-                                        AppearanceMode::Dark,
-                                        AppearanceMode::EyeCare,
-                                    ].into_iter().map(|mode| {
-                                        let ws = ws.clone();
-                                        let btn_id = match mode {
-                                            AppearanceMode::Light => "theme-light",
-                                            AppearanceMode::Dark => "theme-dark",
-                                            AppearanceMode::EyeCare => "theme-eyecare",
-                                        };
-                                        let mut b = Button::new(btn_id)
-                                            .compact()
-                                            .label(mode.label());
-                                        b = if cur_mode == mode {
-                                            b.primary()
-                                        } else {
-                                            b.ghost()
-                                        };
-                                        b.on_click(move |_, _, cx| {
-                                            ws.update(cx, |this, cx| {
-                                                this.set_appearance_mode(mode, cx);
-                                            });
-                                        })
-                                    })),
+                                    .children(
+                                        [
+                                            AppearanceMode::Light,
+                                            AppearanceMode::Dark,
+                                            AppearanceMode::EyeCare,
+                                        ]
+                                        .into_iter()
+                                        .map(|mode| {
+                                            let ws = ws.clone();
+                                            let btn_id = match mode {
+                                                AppearanceMode::Light => "theme-light",
+                                                AppearanceMode::Dark => "theme-dark",
+                                                AppearanceMode::EyeCare => "theme-eyecare",
+                                            };
+                                            render_segmented_pill(
+                                                btn_id,
+                                                mode.label(),
+                                                cur_mode == mode,
+                                                &palette,
+                                                typo.aux_px,
+                                                move |_, cx| {
+                                                    ws.update(cx, |this, cx| {
+                                                        this.set_appearance_mode(mode, cx);
+                                                    });
+                                                },
+                                            )
+                                        }),
+                                    ),
                             )
                             .child(
                                 Button::new("font-dec")
@@ -1197,10 +1200,10 @@ impl Render for CodegWorkspace {
                                 let ws = ws.clone();
                                 this.child(
                                     Button::new("hdr-new-chat")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("新建")
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::SquarePen)
+                                        .tooltip("新建对话")
                                         .on_click(move |_, _, cx| {
                                             ws.update(cx, |this, _| {
                                                 this.bridge.send(UiCommand::CreateConversation {

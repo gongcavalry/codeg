@@ -1,5 +1,6 @@
 //! Antigravity-style clean composer capsule with native macOS IME `Textarea`,
-//! compact ghost selectors (Agent, Model, Mode) at bottom-left, and Send / Stop at bottom-right.
+//! restrained monochrome menus (Agent, Model, Mode) at bottom-left, and an
+//! icon-only blue circular Send button (`ArrowUp`) at bottom-right.
 
 use codeg_lib::acp::types::{AcpAgentInfo, SessionConfigOptionInfo, SessionModeStateInfo};
 use codeg_lib::models::agent::AgentType;
@@ -7,15 +8,71 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    Anchor, App, Entity, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, App, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, rgba,
 };
 
 use crate::backend_bridge::{extract_mode_options, extract_model_option};
 use crate::badges::{agent_display_name, agent_icon};
 use crate::theme::{UiPalette, UiTypography};
+
+fn render_menu_option_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    palette: &UiPalette,
+    font_px: f32,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = palette.sidebar_hover;
+    let bg = if selected {
+        palette.muted
+    } else {
+        rgba(0x00000000).into()
+    };
+    let text_col = if selected {
+        palette.ink
+    } else {
+        palette.ink_secondary
+    };
+    let weight = if selected {
+        FontWeight::MEDIUM
+    } else {
+        FontWeight::NORMAL
+    };
+    let check_col = palette.ink;
+
+    div()
+        .id(id.into())
+        .w_full()
+        .rounded_md()
+        .px_2p5()
+        .py_1p5()
+        .bg(bg)
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .on_click(move |_, w, cx| on_click(w, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(font_px))
+                .font_weight(weight)
+                .text_color(text_col)
+                .child(label.into()),
+        )
+        .when(selected, |this| {
+            this.child(Icon::new(IconName::Check).xsmall().text_color(check_col))
+        })
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_composer(
@@ -42,6 +99,21 @@ pub fn render_composer(
         let (cur, opts) = extract_mode_options(m);
         (cur.to_string(), opts)
     });
+
+    let btn_sz = if typo.body_px >= 17.0 {
+        px(34.)
+    } else {
+        px(30.)
+    };
+    let send_bg = palette.send_bg;
+    let send_hover = palette.send_hover;
+    let send_fg = palette.send_fg;
+    let stop_bg = palette.muted;
+    let stop_hover = palette.sidebar_hover;
+    let stop_border = palette.border;
+    let stop_fg = palette.ink;
+    let palette_copy = *palette;
+    let menu_font = typo.aux_px;
 
     div()
         .w_full()
@@ -71,7 +143,7 @@ pub fn render_composer(
                             .bordered(false),
                     ),
                 )
-                // Compact bottom toolbar: selectors left, Send / Stop right
+                // Compact bottom toolbar: ghost selectors left, icon-only circles right
                 .child(
                     div()
                         .w_full()
@@ -130,7 +202,7 @@ pub fn render_composer(
                                             let pop_entity = cx.entity().clone();
                                             let cb = on_select_agent.clone();
                                             div()
-                                                .min_w(px(240.))
+                                                .min_w(px(230.))
                                                 .max_h(px(340.))
                                                 .flex()
                                                 .flex_col()
@@ -144,20 +216,19 @@ pub fn render_composer(
                                                             agent_display_name(at),
                                                             if avail { "" } else { " (未安装)" }
                                                         );
-                                                        let mut btn = Button::new(("agent-item", idx))
-                                                            .small()
-                                                            .label(lbl);
-                                                        if at == selected_agent {
-                                                            btn = btn.primary();
-                                                        } else {
-                                                            btn = btn.ghost();
-                                                        }
-                                                        btn.on_click(move |_, w, cx| {
-                                                            pop_e.update(cx, |p, cx| {
-                                                                p.dismiss(w, cx)
-                                                            });
-                                                            cb(at, w, cx);
-                                                        })
+                                                        render_menu_option_row(
+                                                            ("agent-item", idx),
+                                                            lbl,
+                                                            at == selected_agent,
+                                                            &palette_copy,
+                                                            menu_font,
+                                                            move |w, cx| {
+                                                                pop_e.update(cx, |p, cx| {
+                                                                    p.dismiss(w, cx)
+                                                                });
+                                                                cb(at, w, cx);
+                                                            },
+                                                        )
                                                     },
                                                 ))
                                         }),
@@ -188,7 +259,7 @@ pub fn render_composer(
                                                     let cfg_id = cfg_id.clone();
                                                     let cur_val = cur_val.clone();
                                                     div()
-                                                        .min_w(px(280.))
+                                                        .min_w(px(270.))
                                                         .max_h(px(360.))
                                                         .flex()
                                                         .flex_col()
@@ -200,27 +271,26 @@ pub fn render_composer(
                                                                 let cid = cid.clone();
                                                                 let cfg_id = cfg_id.clone();
                                                                 let val = val.clone();
-                                                                let mut btn =
-                                                                    Button::new(("m-opt", idx))
-                                                                        .small()
-                                                                        .label(name.clone());
-                                                                if val == cur_val {
-                                                                    btn = btn.primary();
-                                                                } else {
-                                                                    btn = btn.ghost();
-                                                                }
-                                                                btn.on_click(move |_, w, cx| {
-                                                                    pop_e.update(cx, |p, cx| {
-                                                                        p.dismiss(w, cx)
-                                                                    });
-                                                                    cb(
-                                                                        cid.clone(),
-                                                                        cfg_id.clone(),
-                                                                        val.clone(),
-                                                                        w,
-                                                                        cx,
-                                                                    );
-                                                                })
+                                                                let is_sel = val == cur_val;
+                                                                render_menu_option_row(
+                                                                    ("m-opt", idx),
+                                                                    name.clone(),
+                                                                    is_sel,
+                                                                    &palette_copy,
+                                                                    menu_font,
+                                                                    move |w, cx| {
+                                                                        pop_e.update(cx, |p, cx| {
+                                                                            p.dismiss(w, cx)
+                                                                        });
+                                                                        cb(
+                                                                            cid.clone(),
+                                                                            cfg_id.clone(),
+                                                                            val.clone(),
+                                                                            w,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )
                                                             },
                                                         ))
                                                 }),
@@ -280,26 +350,25 @@ pub fn render_composer(
                                                                 let cb = cb.clone();
                                                                 let cid = cid.clone();
                                                                 let id = id.clone();
-                                                                let mut btn =
-                                                                    Button::new(("mode-opt", idx))
-                                                                        .small()
-                                                                        .label(name.clone());
-                                                                if id == cur_id {
-                                                                    btn = btn.primary();
-                                                                } else {
-                                                                    btn = btn.ghost();
-                                                                }
-                                                                btn.on_click(move |_, w, cx| {
-                                                                    pop_e.update(cx, |p, cx| {
-                                                                        p.dismiss(w, cx)
-                                                                    });
-                                                                    cb(
-                                                                        cid.clone(),
-                                                                        id.clone(),
-                                                                        w,
-                                                                        cx,
-                                                                    );
-                                                                })
+                                                                let is_sel = id == cur_id;
+                                                                render_menu_option_row(
+                                                                    ("mode-opt", idx),
+                                                                    name.clone(),
+                                                                    is_sel,
+                                                                    &palette_copy,
+                                                                    menu_font,
+                                                                    move |w, cx| {
+                                                                        pop_e.update(cx, |p, cx| {
+                                                                            p.dismiss(w, cx)
+                                                                        });
+                                                                        cb(
+                                                                            cid.clone(),
+                                                                            id.clone(),
+                                                                            w,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )
                                                             },
                                                         ))
                                                 }),
@@ -317,26 +386,48 @@ pub fn render_composer(
                                     if let Some(cid) = active_connection_id.map(str::to_string) {
                                         let on_cancel = on_cancel.clone();
                                         this.child(
-                                            Button::new("composer-cancel-btn")
-                                                .danger()
-                                                .small()
-                                                .icon(IconName::Square)
-                                                .label("停止")
+                                            div()
+                                                .id("composer-cancel-btn")
+                                                .size(btn_sz)
+                                                .rounded_full()
+                                                .bg(stop_bg)
+                                                .border_1()
+                                                .border_color(stop_border)
+                                                .hover(move |s| s.bg(stop_hover))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .on_click(move |_, w, cx| {
                                                     on_cancel(cid.clone(), w, cx);
-                                                }),
+                                                })
+                                                .child(
+                                                    Icon::new(IconName::Square)
+                                                        .xsmall()
+                                                        .text_color(stop_fg),
+                                                ),
                                         )
                                     } else {
                                         this
                                     }
                                 })
                                 .child(
-                                    Button::new("composer-send-btn")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Send)
-                                        .label("发送")
-                                        .on_click(move |_, w, cx| on_send(w, cx)),
+                                    div()
+                                        .id("composer-send-btn")
+                                        .size(btn_sz)
+                                        .rounded_full()
+                                        .bg(send_bg)
+                                        .hover(move |s| s.bg(send_hover))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(move |_, w, cx| on_send(w, cx))
+                                        .child(
+                                            Icon::new(IconName::ArrowUp)
+                                                .small()
+                                                .text_color(send_fg),
+                                        ),
                                 ),
                         ),
                 ),

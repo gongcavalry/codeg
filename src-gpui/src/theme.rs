@@ -1,14 +1,17 @@
-//! Appearance modes, color palettes, typography scaling, and local persistence.
+//! Appearance modes, restrained monochrome palettes, typography scaling, and local persistence.
 //!
 //! Defaults to clean, minimalist `Light` mode (`14.5px` prose / `13.5px` sidebar)
-//! matching native Codeg / Antigravity aesthetics for general users, while
-//! providing one-click `Dark` and `EyeCare` (`#f3ede0` warm paper, `19px`
-//! large print) modes persisted locally in `<CODEG_DATA_DIR>/ui-appearance.json`.
+//! with restrained neutral grays/charcoals (no loud blue buttons — blue is
+//! reserved exclusively for the circular Send button). Users can toggle `Dark`
+//! or `EyeCare` (`#f3ede0` warm paper, `19px` large print) in `<CODEG_DATA_DIR>/ui-appearance.json`.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, SharedString, px, rgb, rgba};
+use gpui_kit::{
+    App, ElementId, FontWeight, Hsla, InteractiveElement as _, ParentElement as _, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb, rgba,
+};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_STANDARD_BODY_PX: f32 = 14.5;
@@ -100,6 +103,9 @@ pub struct UiPalette {
     pub composer_bg: Hsla,
     pub muted: Hsla,
     pub user_bubble: Hsla,
+    pub seg_bg: Hsla,
+    pub seg_thumb_bg: Hsla,
+    pub seg_thumb_border: Hsla,
     pub ink: Hsla,
     pub ink_secondary: Hsla,
     pub ink_muted: Hsla,
@@ -111,6 +117,9 @@ pub struct UiPalette {
     pub primary_active: Hsla,
     pub primary_fg: Hsla,
     pub accent_soft: Hsla,
+    pub send_bg: Hsla,
+    pub send_hover: Hsla,
+    pub send_fg: Hsla,
     pub star_amber: Hsla,
     pub pending_review: Hsla,
     pub in_progress: Hsla,
@@ -128,104 +137,173 @@ impl UiPalette {
             AppearanceMode::Light => Self {
                 canvas: rgb(0xffffff).into(),
                 header_bg: rgb(0xffffff).into(),
-                sidebar: rgb(0xf7f8fa).into(),
-                sidebar_hover: rgb(0xeceff3).into(),
-                sidebar_active: rgb(0xe3edfd).into(),
-                sidebar_active_bar: rgb(0x2563eb).into(),
-                sidebar_active_border: rgb(0xc7dafb).into(),
-                card: rgb(0xf8f9fb).into(),
+                sidebar: rgb(0xf7f7f8).into(),
+                sidebar_hover: rgb(0xececee).into(),
+                sidebar_active: rgb(0xe6e7eb).into(),
+                sidebar_active_bar: rgb(0x18181b).into(),
+                sidebar_active_border: rgb(0xd8dadd).into(),
+                card: rgb(0xf8f8f9).into(),
                 composer_bg: rgb(0xffffff).into(),
-                muted: rgb(0xf2f4f7).into(),
-                user_bubble: rgb(0xf2f4f7).into(),
+                muted: rgb(0xf1f2f4).into(),
+                user_bubble: rgb(0xf2f3f5).into(),
+                seg_bg: rgb(0xeff0f3).into(),
+                seg_thumb_bg: rgb(0xffffff).into(),
+                seg_thumb_border: rgb(0xdcdfe5).into(),
                 ink: rgb(0x18181b).into(),
-                ink_secondary: rgb(0x3f3f46).into(),
-                ink_muted: rgb(0x71717a).into(),
-                thinking_rail: rgb(0xd4d4d8).into(),
-                border: rgb(0xe4e7ec).into(),
-                border_subtle: rgb(0xeef0f4).into(),
-                primary: rgb(0x2563eb).into(),
-                primary_hover: rgb(0x1d4ed8).into(),
-                primary_active: rgb(0x1e40af).into(),
+                ink_secondary: rgb(0x52525b).into(),
+                ink_muted: rgb(0x8a8a93).into(),
+                thinking_rail: rgb(0xdcdce0).into(),
+                border: rgb(0xe4e4e7).into(),
+                border_subtle: rgb(0xefeff1).into(),
+                primary: rgb(0x18181b).into(),
+                primary_hover: rgb(0x27272a).into(),
+                primary_active: rgb(0x09090b).into(),
                 primary_fg: rgb(0xffffff).into(),
-                accent_soft: rgb(0xeff6ff).into(),
+                accent_soft: rgb(0xf1f2f4).into(),
+                send_bg: rgb(0x2563eb).into(),
+                send_hover: rgb(0x1d4ed8).into(),
+                send_fg: rgb(0xffffff).into(),
                 star_amber: rgb(0xd97706).into(),
-                pending_review: rgb(0x2563eb).into(),
+                pending_review: rgb(0x52525b).into(),
                 in_progress: rgb(0xd97706).into(),
                 success: rgb(0x16a34a).into(),
                 error: rgb(0xdc2626).into(),
                 error_bg: rgb(0xfef2f2).into(),
-                selection: rgba(0xbfdbfe99).into(),
-                scrollbar_thumb: rgba(0x94a3b866).into(),
-                scrollbar_thumb_hover: rgba(0x64748b99).into(),
+                selection: rgba(0xd4d4d899).into(),
+                scrollbar_thumb: rgba(0x9ca3af66).into(),
+                scrollbar_thumb_hover: rgba(0x6b728099).into(),
             },
             AppearanceMode::Dark => Self {
-                canvas: rgb(0x131417).into(),
-                header_bg: rgb(0x131417).into(),
-                sidebar: rgb(0x181a1f).into(),
-                sidebar_hover: rgb(0x22252c).into(),
-                sidebar_active: rgb(0x1e2c46).into(),
-                sidebar_active_bar: rgb(0x3b82f6).into(),
-                sidebar_active_border: rgb(0x2d426b).into(),
-                card: rgb(0x1a1d23).into(),
-                composer_bg: rgb(0x1b1e24).into(),
-                muted: rgb(0x21252d).into(),
-                user_bubble: rgb(0x232730).into(),
-                ink: rgb(0xf1f3f5).into(),
-                ink_secondary: rgb(0xb8bec9).into(),
-                ink_muted: rgb(0x7e8594).into(),
-                thinking_rail: rgb(0x343944).into(),
-                border: rgb(0x2a2e38).into(),
-                border_subtle: rgb(0x20242c).into(),
-                primary: rgb(0x3b82f6).into(),
-                primary_hover: rgb(0x60a5fa).into(),
-                primary_active: rgb(0x2563eb).into(),
-                primary_fg: rgb(0xffffff).into(),
-                accent_soft: rgb(0x1e293b).into(),
+                canvas: rgb(0x131416).into(),
+                header_bg: rgb(0x131416).into(),
+                sidebar: rgb(0x17181b).into(),
+                sidebar_hover: rgb(0x212328).into(),
+                sidebar_active: rgb(0x272930).into(),
+                sidebar_active_bar: rgb(0xf4f4f5).into(),
+                sidebar_active_border: rgb(0x363942).into(),
+                card: rgb(0x1a1b1f).into(),
+                composer_bg: rgb(0x1b1d22).into(),
+                muted: rgb(0x212329).into(),
+                user_bubble: rgb(0x23252c).into(),
+                seg_bg: rgb(0x1e2025).into(),
+                seg_thumb_bg: rgb(0x2c2f37).into(),
+                seg_thumb_border: rgb(0x3c404a).into(),
+                ink: rgb(0xf4f4f5).into(),
+                ink_secondary: rgb(0xa1a1aa).into(),
+                ink_muted: rgb(0x71717a).into(),
+                thinking_rail: rgb(0x32353e).into(),
+                border: rgb(0x292b32).into(),
+                border_subtle: rgb(0x202228).into(),
+                primary: rgb(0xe4e4e7).into(),
+                primary_hover: rgb(0xf4f4f5).into(),
+                primary_active: rgb(0xd4d4d8).into(),
+                primary_fg: rgb(0x18181b).into(),
+                accent_soft: rgb(0x25272e).into(),
+                send_bg: rgb(0x3b82f6).into(),
+                send_hover: rgb(0x2563eb).into(),
+                send_fg: rgb(0xffffff).into(),
                 star_amber: rgb(0xf59e0b).into(),
-                pending_review: rgb(0x60a5fa).into(),
+                pending_review: rgb(0xa1a1aa).into(),
                 in_progress: rgb(0xf59e0b).into(),
                 success: rgb(0x22c55e).into(),
                 error: rgb(0xef4444).into(),
                 error_bg: rgb(0x2c1618).into(),
-                selection: rgba(0x3b82f666).into(),
-                scrollbar_thumb: rgba(0x6b728066).into(),
-                scrollbar_thumb_hover: rgba(0x9ca3af99).into(),
+                selection: rgba(0x52525b88).into(),
+                scrollbar_thumb: rgba(0x71717a66).into(),
+                scrollbar_thumb_hover: rgba(0xa1a1aa99).into(),
             },
             AppearanceMode::EyeCare => Self {
                 canvas: rgb(0xf3ede0).into(),
-                header_bg: rgb(0xf6f1e5).into(),
-                sidebar: rgb(0xe7decb).into(),
-                sidebar_hover: rgb(0xddd2bc).into(),
+                header_bg: rgb(0xf5efe2).into(),
+                sidebar: rgb(0xe8dfcc).into(),
+                sidebar_hover: rgb(0xdfd4be).into(),
                 sidebar_active: rgb(0xfaf6ec).into(),
-                sidebar_active_bar: rgb(0x9e4718).into(),
-                sidebar_active_border: rgb(0xcbb894).into(),
+                sidebar_active_bar: rgb(0x4a3f33).into(),
+                sidebar_active_border: rgb(0xcbb998).into(),
                 card: rgb(0xfaf6ec).into(),
                 composer_bg: rgb(0xfaf6ec).into(),
                 muted: rgb(0xebe2d0).into(),
-                user_bubble: rgb(0xe8dbc3).into(),
+                user_bubble: rgb(0xe8dcc6).into(),
+                seg_bg: rgb(0xdfd4be).into(),
+                seg_thumb_bg: rgb(0xfaf6ec).into(),
+                seg_thumb_border: rgb(0xcab897).into(),
                 ink: rgb(0x24201a).into(),
-                ink_secondary: rgb(0x4a4236).into(),
-                ink_muted: rgb(0x6b6152).into(),
-                thinking_rail: rgb(0xb8a285).into(),
-                border: rgb(0xd5cab4).into(),
-                border_subtle: rgb(0xe0d6c2).into(),
-                primary: rgb(0x9e4718).into(),
-                primary_hover: rgb(0x873b12).into(),
-                primary_active: rgb(0x70300d).into(),
+                ink_secondary: rgb(0x4e463a).into(),
+                ink_muted: rgb(0x756a5a).into(),
+                thinking_rail: rgb(0xc2b097).into(),
+                border: rgb(0xd6cbb6).into(),
+                border_subtle: rgb(0xe2d8c4).into(),
+                primary: rgb(0x3d352c).into(),
+                primary_hover: rgb(0x2e2821).into(),
+                primary_active: rgb(0x201b16).into(),
                 primary_fg: rgb(0xfaf6ec).into(),
-                accent_soft: rgb(0xe8d6be).into(),
+                accent_soft: rgb(0xe6dbc7).into(),
+                send_bg: rgb(0x2b6488).into(),
+                send_hover: rgb(0x22516e).into(),
+                send_fg: rgb(0xfaf6ec).into(),
                 star_amber: rgb(0xc27810).into(),
-                pending_review: rgb(0x2f6385).into(),
+                pending_review: rgb(0x5c5244).into(),
                 in_progress: rgb(0xbf6522).into(),
                 success: rgb(0x336943).into(),
                 error: rgb(0xa6362e).into(),
                 error_bg: rgb(0xf2dcd6).into(),
-                selection: rgba(0xe0c49fa6).into(),
+                selection: rgba(0xd8c3a599).into(),
                 scrollbar_thumb: rgba(0x9e8c7270).into(),
                 scrollbar_thumb_hover: rgba(0x7a6a55aa).into(),
             },
         }
     }
+}
+
+/// Restrained neutral segmented pill used for theme and view switches (zero loud colors).
+pub fn render_segmented_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: &UiPalette,
+    font_px: f32,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<gpui_kit::Div> {
+    let hover_ink = palette.ink;
+    let bg = if active {
+        palette.seg_thumb_bg
+    } else {
+        rgba(0x00000000).into()
+    };
+    let border = if active {
+        palette.seg_thumb_border
+    } else {
+        rgba(0x00000000).into()
+    };
+    let text_col = if active {
+        palette.ink
+    } else {
+        palette.ink_muted
+    };
+    let weight = if active {
+        FontWeight::MEDIUM
+    } else {
+        FontWeight::NORMAL
+    };
+
+    div()
+        .id(id.into())
+        .px_2p5()
+        .py(px(3.5))
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(font_px))
+        .font_weight(weight)
+        .text_color(text_col)
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover_ink))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(move |_, w, cx| on_click(w, cx))
+        .child(label.into())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -312,18 +390,18 @@ pub fn apply_theme(cx: &mut App, mode: AppearanceMode, offset_px: f32) {
         c.list_hover = p.sidebar_hover;
         c.list_active = p.sidebar_active;
         c.list_active_border = p.sidebar_active_border;
-        c.list_highlight_foreground = p.primary;
+        c.list_highlight_foreground = p.ink;
 
         c.muted = p.muted;
         c.muted_foreground = p.ink_muted;
         c.border = p.border;
         c.input = p.border;
-        c.ring = p.primary;
-        c.caret = p.primary;
+        c.ring = p.border;
+        c.caret = p.ink;
         c.selection = p.selection;
-        c.link = p.primary;
-        c.link_hover = p.primary_hover;
-        c.link_active = p.primary_active;
+        c.link = p.ink;
+        c.link_hover = p.ink_secondary;
+        c.link_active = p.ink;
 
         c.primary = p.primary;
         c.primary_hover = p.primary_hover;
@@ -389,6 +467,12 @@ mod tests {
         assert_eq!(typo.sidebar_px, 13.5);
         assert_eq!(typo.meta_px, 12.0);
         assert_eq!(typo.mono_px, 13.0);
+
+        let p = UiPalette::for_mode(AppearanceMode::Light);
+        let prim: Rgba = p.primary.into();
+        let send: Rgba = p.send_bg.into();
+        assert!((prim.r - prim.b).abs() < 0.05, "general primary chrome must be neutral, not blue");
+        assert!(send.b > send.r + 0.4, "send button keeps restrained blue accent");
     }
 
     #[test]

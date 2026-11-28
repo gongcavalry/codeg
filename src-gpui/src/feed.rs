@@ -492,14 +492,14 @@ pub fn render_feed_row(
                         .child(
                             Icon::new(agent_icon(*agent_type))
                                 .xsmall()
-                                .text_color(palette.primary),
+                                .text_color(palette.ink_muted),
                         )
                         .child(
                             div()
                                 .text_size(px(typo.aux_px))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(if *is_live {
-                                    palette.primary
+                                    palette.ink
                                 } else {
                                     palette.ink_secondary
                                 })
@@ -825,7 +825,7 @@ pub fn render_feed_row(
             .items_center()
             .gap_1p5()
             .text_size(px(typo.meta_px))
-            .text_color(palette.primary)
+            .text_color(palette.ink_muted)
             .child(Icon::new(IconName::RefreshCw).xsmall())
             .child("正在生成…")
             .into_any_element(),
@@ -870,7 +870,7 @@ pub fn render_message_region(
                     .child(
                         Icon::new(IconName::Sparkles)
                             .large()
-                            .text_color(palette.primary),
+                            .text_color(palette.ink_muted),
                     )
                     .child(
                         div()
@@ -968,7 +968,7 @@ pub fn render_permission_banner(
                 .rounded_xl()
                 .bg(palette.card)
                 .border_1()
-                .border_color(palette.primary)
+                .border_color(palette.border)
                 .p_3p5()
                 .flex()
                 .flex_col()
@@ -985,7 +985,7 @@ pub fn render_permission_banner(
                                 .gap_1p5()
                                 .text_size(px(typo.aux_px))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.primary)
+                                .text_color(palette.ink)
                                 .child(Icon::new(IconName::ShieldAlert).small())
                                 .child(format!("请求确认: {}", perm.tool_title)),
                         )
@@ -1020,9 +1020,9 @@ pub fn render_permission_banner(
                             let cb = on_pick.clone();
                             let mut btn = Button::new(("perm-opt", i)).small().label(opt.name.clone());
                             if opt.kind.contains("allow_once") {
-                                btn = btn.primary();
-                            } else {
                                 btn = btn.outline();
+                            } else {
+                                btn = btn.ghost();
                             }
                             btn.on_click(move |_, w, cx| {
                                 cb(cid.clone(), rid.clone(), oid.clone(), w, cx);
@@ -1055,7 +1055,7 @@ pub fn render_question_banner(
             .rounded_xl()
             .bg(palette.card)
             .border_1()
-            .border_color(palette.pending_review)
+            .border_color(palette.border)
             .p_3p5()
             .flex()
             .flex_col()
@@ -1064,7 +1064,7 @@ pub fn render_question_banner(
                 div()
                     .text_size(px(typo.aux_px))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(palette.pending_review)
+                    .text_color(palette.ink)
                     .child("Agent 向你确认选项"),
             )
             .children(card.questions.iter().enumerate().map(|(q_idx, spec)| {
@@ -1130,7 +1130,7 @@ pub fn render_question_banner(
                     .gap_1p5()
                     .child(
                         Button::new("q-submit-ok")
-                            .primary()
+                            .outline()
                             .small()
                             .label("提交")
                             .on_click(move |_, w, cx| {
